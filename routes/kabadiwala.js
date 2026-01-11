@@ -131,25 +131,60 @@ router.post("/add", async (req, res) => {
     const kabadi_id = mainRes.rows[0].id;
 
     for (const s of scraps) {
-      const rateRes = await client.query(
-        `SELECT vr.vendor_rate, st.material_type
-         FROM vendor_rates vr
-         JOIN scrap_types st ON st.id = vr.scrap_type_id
-         WHERE vr.vendor_id=$1 AND vr.scrap_type_id=$2`,
-        [vendor_id, s.scrap_type_id]
-      );
+      if (s.scrap_type_id) {
+        const rateRes = await client.query(
+          `SELECT vr.vendor_rate, st.material_type
+           FROM vendor_rates vr
+           JOIN scrap_types st ON st.id = vr.scrap_type_id
+           WHERE vr.vendor_id=$1 AND vr.scrap_type_id=$2`,
+          [vendor_id, s.scrap_type_id]
+        );
 
-      const rate = Number(rateRes.rows[0].vendor_rate);
-      const weight = Number(s.weight);
-      const amount = rate * weight;
-      totalAmount += amount;
+        if (rateRes.rowCount === 0) {
+          // vendor has no configured rate for this material
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: `Vendor has no rate for scrap_type_id: ${s.scrap_type_id}` });
+        }
 
-      await client.query(
-        `INSERT INTO kabadiwala_scraps
-         (id, kabadiwala_id, scrap_type_id, material, weight, rate, amount)
-         VALUES (uuid_generate_v4(),$1,$2,$3,$4,$5,$6)`,
-        [kabadi_id, s.scrap_type_id, rateRes.rows[0].material_type, weight, rate, amount]
-      );
+        const vendorRate = Number(rateRes.rows[0].vendor_rate);
+        const material = rateRes.rows[0].material_type;
+        const providedRate = s.rate !== undefined && s.rate !== null && s.rate !== '' ? Number(s.rate) : null;
+        const rate = providedRate !== null && !Number.isNaN(providedRate) ? providedRate : vendorRate;
+
+        const weight = Number(s.weight);
+        const amount = Number((rate * weight).toFixed(2));
+        totalAmount += amount;
+
+        await client.query(
+          `INSERT INTO kabadiwala_scraps
+           (id, kabadiwala_id, scrap_type_id, material, weight, rate, amount)
+           VALUES (uuid_generate_v4(),$1,$2,$3,$4,$5,$6)`,
+          [kabadi_id, s.scrap_type_id, material, weight, rate, amount]
+        );
+      } else if (s.material) {
+        // new material name provided by client; require explicit rate
+        const material = String(s.material).trim();
+        const providedRate = s.rate !== undefined && s.rate !== null && s.rate !== '' ? Number(s.rate) : null;
+        if (providedRate === null || Number.isNaN(providedRate)) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: `Rate required for new material: ${material}` });
+        }
+
+        const rate = Number(providedRate);
+        const weight = Number(s.weight);
+        const amount = Number((rate * weight).toFixed(2));
+        totalAmount += amount;
+
+        await client.query(
+          `INSERT INTO kabadiwala_scraps
+           (id, kabadiwala_id, scrap_type_id, material, weight, rate, amount)
+           VALUES (uuid_generate_v4(),$1,$2,$3,$4,$5,$6)`,
+          [kabadi_id, null, material, weight, rate, amount]
+        );
+      } else {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Invalid scrap entry: missing scrap_type_id or material" });
+      }
     }
 
     await client.query(

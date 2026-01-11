@@ -153,42 +153,71 @@ router.post("/add", async (req, res) => {
 
     /* PROCESS SCRAPS */
     for (const s of scraps) {
-      const scrapTypeId = s.scrap_type_id || s.material || s.material_id;
+      // handle existing scrap types (by id) or new material names provided by client
+      if (s.scrap_type_id) {
+        const rateQuery = await client.query(
+          `
+          SELECT vr.vendor_rate, st.material_type 
+          FROM vendor_rates vr
+          JOIN scrap_types st ON st.id = vr.scrap_type_id
+          WHERE vr.vendor_id = $1 AND vr.scrap_type_id = $2
+        `,
+          [vendor_id, s.scrap_type_id]
+        );
 
-      const rateQuery = await client.query(
-        `
-        SELECT vr.vendor_rate, st.material_type 
-        FROM vendor_rates vr
-        JOIN scrap_types st ON st.id = vr.scrap_type_id
-        WHERE vr.vendor_id = $1 AND vr.scrap_type_id = $2
-      `,
-        [vendor_id, scrapTypeId]
-      );
+        if (rateQuery.rowCount === 0) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            error: `Vendor has no rate for scrap_type_id: ${s.scrap_type_id}`,
+          });
+        }
 
-      if (rateQuery.rowCount === 0) {
+        const vendor_rate = Number(rateQuery.rows[0].vendor_rate);
+        const material = rateQuery.rows[0].material_type;
+        const providedRate = s.rate !== undefined && s.rate !== null && s.rate !== '' ? Number(s.rate) : null;
+        const rate = providedRate !== null && !Number.isNaN(providedRate) ? providedRate : vendor_rate;
+        const weight = Number(s.weight);
+        const amount = Number((rate * weight).toFixed(2));
+
+        totalAmount += amount;
+
+        const scrapId = randomUUID();
+        await client.query(
+          `
+          INSERT INTO feriwala_scraps 
+          (id, feriwala_id, material, weight, rate, amount)
+          VALUES ($1, $2, $3, $4, $5, $6)
+        `,
+          [scrapId, feriwala_id, material, weight, rate, amount]
+        );
+      } else if (s.material) {
+        // client provided a new material name; require explicit rate
+        const material = String(s.material).trim();
+        const providedRate = s.rate !== undefined && s.rate !== null && s.rate !== '' ? Number(s.rate) : null;
+        if (providedRate === null || Number.isNaN(providedRate)) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: `Rate required for new material: ${material}` });
+        }
+
+        const rate = Number(providedRate);
+        const weight = Number(s.weight);
+        const amount = Number((rate * weight).toFixed(2));
+
+        totalAmount += amount;
+
+        const scrapId = randomUUID();
+        await client.query(
+          `
+          INSERT INTO feriwala_scraps 
+          (id, feriwala_id, material, weight, rate, amount)
+          VALUES ($1, $2, $3, $4, $5, $6)
+        `,
+          [scrapId, feriwala_id, material, weight, rate, amount]
+        );
+      } else {
         await client.query("ROLLBACK");
-        return res.status(400).json({
-          error: `Vendor has no rate for scrap_type_id: ${scrapTypeId}`,
-        });
+        return res.status(400).json({ error: "Invalid scrap entry: missing scrap_type_id or material" });
       }
-
-      const vendor_rate = Number(rateQuery.rows[0].vendor_rate);
-      const material = rateQuery.rows[0].material_type;
-      const weight = Number(s.weight);
-      const amount = vendor_rate * weight;
-
-      totalAmount += amount;
-
-      /* INSERT SCRAP ENTRY */
-      const scrapId = randomUUID();
-      await client.query(
-        `
-        INSERT INTO feriwala_scraps 
-        (id, feriwala_id, material, weight, rate, amount)
-        VALUES ($1, $2, $3, $4, $5, $6)
-      `,
-        [scrapId, feriwala_id, material, weight, vendor_rate, amount]
-      );
     }
 
     /* UPDATE TOTAL AMOUNT */
@@ -430,7 +459,7 @@ router.get("/balances", async (req, res) => {
 
     res.json({ success: true, balances: results });
   } catch (err) {
-    console.error("❌ Balances Error:", err);
+    console.error("❌ Balances Error:", err && err.stack ? err.stack : err);
     res.status(500).json({ error: "Failed to load balances" });
   }
 });
