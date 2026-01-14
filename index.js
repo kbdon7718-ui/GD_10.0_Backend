@@ -14,6 +14,8 @@ import truckRoutes from "./routes/truck.js";
 import dashboardRoutes from "./routes/dashboard.js";
 //import bankRoutes from "./routes/bank.js";
 import rokadiRoutes from "./routes/rokadi.js";
+import authAdminRoutes from "./routes/authAdmin.js";
+import vendorRoutes from "./routes/vendor.js";
 
 
 
@@ -53,6 +55,12 @@ app.use("/api/rokadi", rokadiRoutes);
 //app.use("/api/bank", bankRoutes);
 
 app.use("/api/rates", ratesRoutes);
+
+// 🔐 Supabase Admin user management (owner-only)
+app.use("/api/admin", authAdminRoutes);
+
+// 🧾 Vendor portal (vendor-only)
+app.use("/api/vendor", vendorRoutes);
 
 // 🟠 404 Handler
 app.use((req, res) => {
