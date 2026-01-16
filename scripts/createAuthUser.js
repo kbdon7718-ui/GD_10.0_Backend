@@ -11,7 +11,7 @@ function getArg(flag) {
 
 function usageAndExit() {
   console.log(
-    "Usage: node scripts/createAuthUser.js --role owner|vendor --password <pw> [--email <email>] [--phone <phone>] [--vendor_id <uuid>]"
+    "Usage: node scripts/createAuthUser.js --role owner|vendor|admin --password <pw> [--email <email>] [--phone <phone>] [--vendor_id <uuid>]"
   );
   process.exit(1);
 }
@@ -22,7 +22,7 @@ const phone = getArg("--phone");
 const password = getArg("--password");
 const vendorId = getArg("--vendor_id");
 
-if (!role || !["owner", "vendor"].includes(role)) usageAndExit();
+if (!role || !["owner", "vendor", "admin"].includes(role)) usageAndExit();
 if (!password || password.length < 8) usageAndExit();
 if (!email && !phone) usageAndExit();
 if (role === "vendor" && !vendorId) usageAndExit();
