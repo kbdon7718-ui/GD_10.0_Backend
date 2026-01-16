@@ -40,14 +40,16 @@ export async function requireOwnerSupabase(req, res, next) {
     }
 
     const user = data.user;
-    const role = await fetchRoleByUserId(user.id);
+    const roleRaw = await fetchRoleByUserId(user.id);
+    const role = String(roleRaw || "").toLowerCase();
+    const effectiveRole = role === "godam" ? "owner" : role;
 
-    if (role !== "owner") {
+    if (effectiveRole !== "owner") {
       return res.status(403).json({ success: false, error: "Owner access required" });
     }
 
     req.authUser = user;
-    req.authRole = role;
+    req.authRole = effectiveRole;
     next();
   } catch (err) {
     console.error("❌ requireOwnerSupabase error:", err?.message || err);

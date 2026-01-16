@@ -21,6 +21,17 @@ async function writeAdminAudit({ adminUserId, action, targetTable = null, target
   }
 }
 
+function normalizeRoleForDb(inputRole) {
+  const role = String(inputRole || "").trim().toLowerCase();
+  if (!role) return null;
+
+  // Your DB constraint example allows: godam, vendor, admin.
+  // The app historically used owner/manager. Map those to 'godam' for compatibility.
+  if (role === "owner" || role === "manager") return "godam";
+  if (role === "godam" || role === "vendor" || role === "admin") return role;
+  return null;
+}
+
 function normalizeEmail(value) {
   if (!value) return null;
   const email = String(value).trim().toLowerCase();
@@ -36,11 +47,19 @@ function normalizePhone(value) {
 
 router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
   try {
-    const role = String(req.body?.role || "").trim().toLowerCase();
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(500).json({
+        success: false,
+        error: "Server misconfigured: SUPABASE_SERVICE_ROLE_KEY is missing. Required for creating users.",
+      });
+    }
+
+    const role = normalizeRoleForDb(req.body?.role);
     const email = normalizeEmail(req.body?.email);
     const phone = normalizePhone(req.body?.phone);
     const password = String(req.body?.password || "");
     const vendorId = req.body?.vendor_id ? String(req.body.vendor_id) : null;
+    const godownId = req.body?.godown_id ? String(req.body.godown_id) : null;
 
     if (!password || password.length < 8) {
       return res.status(400).json({ success: false, error: "Password must be at least 8 characters" });
@@ -50,12 +69,16 @@ router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
       return res.status(400).json({ success: false, error: "Provide at least one of email or phone" });
     }
 
-    if (!role || !["owner", "vendor", "admin"].includes(role)) {
-      return res.status(400).json({ success: false, error: "Role must be 'owner', 'vendor', or 'admin'" });
+    if (!role) {
+      return res.status(400).json({ success: false, error: "Role must be 'godam', 'vendor', or 'admin'" });
     }
 
     if (role === "vendor" && !vendorId) {
       return res.status(400).json({ success: false, error: "vendor_id is required when role is 'vendor'" });
+    }
+
+    if (role !== "vendor" && vendorId) {
+      return res.status(400).json({ success: false, error: "vendor_id is only allowed for role 'vendor'" });
     }
 
     const supabaseAdmin = getSupabaseAdminClient();
@@ -83,6 +106,7 @@ router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
       phone: phone || null,
       role,
       ...(vendorId ? { vendor_id: vendorId } : {}),
+      ...(godownId ? { godown_id: godownId } : {}),
     };
 
     const profileRes = await supabaseAdmin.from("profiles").insert(profilePayload);
@@ -98,7 +122,7 @@ router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
       action: "create_user",
       targetTable: "profiles",
       targetId: user.id,
-      details: { created_role: role, email: email || null, phone: phone || null, vendor_id: vendorId },
+      details: { created_role: role, email: email || null, phone: phone || null, vendor_id: vendorId, godown_id: godownId },
     });
 
     return res.json({
@@ -108,7 +132,140 @@ router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
     });
   } catch (err) {
     console.error("❌ admin create user error:", err?.message || err);
-    res.status(500).json({ success: false, error: "Failed to create user" });
+    res.status(500).json({ success: false, error: err?.message || "Failed to create user" });
+  }
+});
+
+router.patch("/users/:id", requireAdminOrOwnerSupabase, async (req, res) => {
+  try {
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(500).json({
+        success: false,
+        error: "Server misconfigured: SUPABASE_SERVICE_ROLE_KEY is missing. Required for updating users.",
+      });
+    }
+
+    const userId = String(req.params.id || "").trim();
+    if (!userId) return res.status(400).json({ success: false, error: "Missing user id" });
+
+    const roleIncoming = req.body?.role;
+    const emailIncoming = req.body?.email;
+    const phoneIncoming = req.body?.phone;
+    const passwordIncoming = req.body?.password;
+    const vendorIncoming = req.body?.vendor_id;
+    const godownIncoming = req.body?.godown_id;
+
+    // Load current profile to validate constraints before update
+    const currentRes = await pool.query(
+      `SELECT id, email, phone, role, vendor_id, godown_id FROM profiles WHERE id = $1 LIMIT 1`,
+      [userId]
+    );
+    const current = currentRes.rows?.[0];
+    if (!current) return res.status(404).json({ success: false, error: "Profile not found" });
+
+    const nextRole = roleIncoming !== undefined ? normalizeRoleForDb(roleIncoming) : String(current.role || "");
+    if (!nextRole) return res.status(400).json({ success: false, error: "Invalid role" });
+
+    // Do not allow clearing to null via empty string; treat empty as "no change".
+    const nextEmail = emailIncoming !== undefined ? (normalizeEmail(emailIncoming) || current.email) : current.email;
+    const nextPhone = phoneIncoming !== undefined ? (normalizePhone(phoneIncoming) || current.phone) : current.phone;
+
+    if (!nextEmail && !nextPhone) {
+      return res.status(400).json({ success: false, error: "Provide at least one of email or phone" });
+    }
+
+    let nextVendorId = current.vendor_id;
+    if (nextRole === "vendor") {
+      nextVendorId = vendorIncoming !== undefined ? (vendorIncoming ? String(vendorIncoming) : null) : current.vendor_id;
+      if (!nextVendorId) return res.status(400).json({ success: false, error: "vendor_id is required when role is 'vendor'" });
+    } else {
+      nextVendorId = null;
+    }
+
+    const nextGodownId = godownIncoming !== undefined ? (godownIncoming ? String(godownIncoming) : null) : current.godown_id;
+
+    const supabaseAdmin = getSupabaseAdminClient();
+
+    // Update auth user fields (best-effort). Only update when a non-empty value is provided.
+    const authUpdate = {};
+    if (emailIncoming !== undefined) {
+      const normalized = normalizeEmail(emailIncoming);
+      if (normalized) authUpdate.email = normalized;
+    }
+    if (phoneIncoming !== undefined) {
+      const normalized = normalizePhone(phoneIncoming);
+      if (normalized) authUpdate.phone = normalized;
+    }
+    if (passwordIncoming !== undefined) {
+      const pass = String(passwordIncoming || "");
+      if (!pass || pass.length < 8) {
+        return res.status(400).json({ success: false, error: "Password must be at least 8 characters" });
+      }
+      authUpdate.password = pass;
+    }
+
+    if (Object.keys(authUpdate).length > 0) {
+      const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, authUpdate);
+      if (error) return res.status(400).json({ success: false, error: error.message });
+    }
+
+    const updateRes = await pool.query(
+      `
+      UPDATE profiles
+      SET email = $1,
+          phone = $2,
+          role = $3,
+          vendor_id = $4,
+          godown_id = $5
+      WHERE id = $6
+      RETURNING id, email, phone, role, vendor_id, godown_id, created_at
+      `,
+      [nextEmail || null, nextPhone || null, nextRole, nextVendorId, nextGodownId, userId]
+    );
+
+    await writeAdminAudit({
+      adminUserId: req.authUser?.id,
+      action: "update_user",
+      targetTable: "profiles",
+      targetId: userId,
+      details: { role: nextRole, email: nextEmail || null, phone: nextPhone || null, vendor_id: nextVendorId, godown_id: nextGodownId },
+    });
+
+    return res.json({ success: true, profile: updateRes.rows?.[0] || null });
+  } catch (err) {
+    console.error("❌ admin update user error:", err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || "Failed to update user" });
+  }
+});
+
+router.delete("/users/:id", requireAdminOrOwnerSupabase, async (req, res) => {
+  try {
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(500).json({
+        success: false,
+        error: "Server misconfigured: SUPABASE_SERVICE_ROLE_KEY is missing. Required for deleting users.",
+      });
+    }
+
+    const userId = String(req.params.id || "").trim();
+    if (!userId) return res.status(400).json({ success: false, error: "Missing user id" });
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    const { error } = await supabaseAdmin.auth.admin.deleteUser(userId);
+    if (error) return res.status(400).json({ success: false, error: error.message });
+
+    await writeAdminAudit({
+      adminUserId: req.authUser?.id,
+      action: "delete_user",
+      targetTable: "auth.users",
+      targetId: userId,
+      details: null,
+    });
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("❌ admin delete user error:", err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || "Failed to delete user" });
   }
 });
 
@@ -137,6 +294,8 @@ router.get("/profiles", requireAdminOrOwnerSupabase, async (req, res) => {
         p.phone,
         p.role,
         p.vendor_id,
+        p.godown_id,
+        p.created_at,
         v.name AS vendor_name,
         v.vendor_type
       FROM profiles p

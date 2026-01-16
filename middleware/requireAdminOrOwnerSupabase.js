@@ -26,6 +26,13 @@ async function fetchRoleByUserId(userId) {
 
 export async function requireAdminOrOwnerSupabase(req, res, next) {
   try {
+    const devAdminHeader = String(req.headers["x-dev-admin"] || "").trim();
+    if (devAdminHeader === "1" && !requireDevAdminBypass(req)) {
+      // Make the failure mode explicit; otherwise the UI sees "Missing Bearer token"
+      // even though it attempted the dev-bypass path.
+      return res.status(401).json({ success: false, error: "Dev admin bypass is disabled on server" });
+    }
+
     if (requireDevAdminBypass(req)) {
       req.authUser = { id: "dev-admin" };
       req.authRole = "admin";
@@ -50,12 +57,15 @@ export async function requireAdminOrOwnerSupabase(req, res, next) {
     const roleRaw = await fetchRoleByUserId(user.id);
     const role = String(roleRaw || "").toLowerCase();
 
-    if (role !== "owner" && role !== "admin") {
+    // Support schemas where owner is called 'godam'
+    const effectiveRole = role === "godam" ? "owner" : role;
+
+    if (effectiveRole !== "owner" && effectiveRole !== "admin") {
       return res.status(403).json({ success: false, error: "Admin/Owner access required" });
     }
 
     req.authUser = user;
-    req.authRole = role;
+    req.authRole = effectiveRole;
     next();
   } catch (err) {
     console.error("❌ requireAdminOrOwnerSupabase error:", err?.message || err);

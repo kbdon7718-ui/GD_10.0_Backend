@@ -11,18 +11,25 @@ function getArg(flag) {
 
 function usageAndExit() {
   console.log(
-    "Usage: node scripts/createAuthUser.js --role owner|vendor|admin --password <pw> [--email <email>] [--phone <phone>] [--vendor_id <uuid>]"
+    "Usage: node scripts/createAuthUser.js --role godam|vendor|admin --password <pw> [--email <email>] [--phone <phone>] [--vendor_id <uuid>]"
   );
   process.exit(1);
 }
 
-const role = (getArg("--role") || "").trim().toLowerCase();
+function normalizeRole(inputRole) {
+  const r = String(inputRole || "").trim().toLowerCase();
+  if (r === "owner" || r === "manager") return "godam";
+  if (r === "godam" || r === "vendor" || r === "admin") return r;
+  return "";
+}
+
+const role = normalizeRole(getArg("--role"));
 const email = getArg("--email");
 const phone = getArg("--phone");
 const password = getArg("--password");
 const vendorId = getArg("--vendor_id");
 
-if (!role || !["owner", "vendor", "admin"].includes(role)) usageAndExit();
+if (!role || !["godam", "vendor", "admin"].includes(role)) usageAndExit();
 if (!password || password.length < 8) usageAndExit();
 if (!email && !phone) usageAndExit();
 if (role === "vendor" && !vendorId) usageAndExit();
