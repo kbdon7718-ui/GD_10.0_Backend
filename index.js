@@ -29,16 +29,19 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// 🟢 Root Test
-app.get("/", async (req, res) => {
+// 🟢 Root Test (does not depend on DB)
+app.get("/", (req, res) => {
+  res.json({ ok: true, service: "scrapco-backend" });
+});
+
+// 🩺 Health check (includes DB status)
+app.get("/health", async (req, res) => {
   try {
-    const result = await pool.query("SELECT NOW()");
-    res.send(
-      `✅ ScrapCo Backend API connected to Supabase! Time: ${result.rows[0].now}`
-    );
+    await pool.query("SELECT 1");
+    res.json({ ok: true, db: true });
   } catch (err) {
     console.error("❌ Database connection error:", err.message);
-    res.status(500).send("Database connection failed: " + err.message);
+    res.status(500).json({ ok: false, db: false, error: err.message });
   }
 });
 
@@ -69,4 +72,6 @@ app.use((req, res) => {
 
 // 🟢 Start Server
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`🚀 ScrapCo Backend running on port ${PORT}`));
+app.listen(PORT, "0.0.0.0", () =>
+  console.log(`🚀 ScrapCo Backend running on port ${PORT}`)
+);
