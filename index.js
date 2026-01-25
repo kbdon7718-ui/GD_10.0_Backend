@@ -26,15 +26,18 @@ import { pool } from "./config/db.js";
 dotenv.config();
 
 const app = express();
-app.use(
-  cors({
-    origin: true,
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-dev-admin"],
-  })
-);
-app.options("*", cors());
+const corsOptions = {
+  origin: true,
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-dev-admin"],
+};
+
+app.use(cors(corsOptions));
+
+// Express 5 (path-to-regexp v6) does not accept "*" as a path.
+// Use a regex to match all paths for preflight requests.
+app.options(/.*/, cors(corsOptions));
 app.use(express.json());
 
 // 🟢 Root Test (does not depend on DB)
