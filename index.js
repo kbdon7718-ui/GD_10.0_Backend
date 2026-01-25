@@ -26,7 +26,15 @@ import { pool } from "./config/db.js";
 dotenv.config();
 
 const app = express();
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-dev-admin"],
+  })
+);
+app.options("*", cors());
 app.use(express.json());
 
 // 🟢 Root Test (does not depend on DB)
