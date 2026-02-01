@@ -2,10 +2,219 @@ import express from "express";
 import { pool } from "../config/db.js";
 import { requireVendorSupabase } from "../middleware/requireVendorSupabase.js";
 import dotenv from "dotenv";
+import { createHmac } from "crypto";
 
 dotenv.config();
 
 const router = express.Router();
+
+// Simple SSE subscription store: vendor_id -> Set of response objects
+const sseClients = new Map();
+
+async function getFetch() {
+  if (typeof fetch === 'function') return fetch;
+  try {
+    const mod = await import('node-fetch');
+    return mod.default || mod;
+  } catch (e) {
+    throw new Error('No fetch implementation available. Install node-fetch or use Node 18+');
+  }
+}
+
+function sendSse(vendor_id, event, data) {
+  const set = sseClients.get(String(vendor_id)) || new Set();
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of set) {
+    try { res.write(payload); } catch (e) { /* ignore */ }
+  }
+}
+
+function signBodyHex(rawBodyString) {
+  const secret = process.env.VENDOR_WEBHOOK_SECRET;
+  if (!secret) return null;
+  return createHmac('sha256', secret).update(rawBodyString).digest('hex');
+}
+
+async function forwardJson({ url, payload }) {
+  const _fetch = await getFetch();
+  const body = JSON.stringify(payload);
+  const sig = signBodyHex(body);
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (sig) headers['x-scrapco-signature'] = sig;
+
+  let resp;
+  try {
+    resp = await _fetch(url, { method: 'POST', headers, body });
+  } catch (err) {
+    const causeCode = err?.cause?.code;
+    const message = causeCode
+      ? `Customer backend unreachable (${url}): ${causeCode}`
+      : `Customer backend unreachable (${url}): ${err?.message || 'fetch failed'}`;
+    const e = new Error(message);
+    e.status = 502;
+    throw e;
+  }
+
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => '');
+    const safeTxt = String(txt || resp.statusText || '').slice(0, 1200);
+    const safeBody = String(body || '').slice(0, 800);
+    const e = new Error(
+      `Customer backend error ${resp.status} at ${url}: ${safeTxt || 'Unknown error'} (sent: ${safeBody})`
+    );
+    e.status = 502;
+    throw e;
+  }
+}
+
+// SSE endpoint for vendor clients to receive offers
+router.get('/events', (req, res) => {
+  const vendor_id = req.query.vendor_id;
+  if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const set = sseClients.get(String(vendor_id)) || new Set();
+  set.add(res);
+  sseClients.set(String(vendor_id), set);
+
+  req.on('close', () => {
+    set.delete(res);
+    if (set.size === 0) sseClients.delete(String(vendor_id));
+  });
+});
+
+// Vendor posts live location which this backend forwards to the customer system
+router.post('/live-location', async (req, res) => {
+  try {
+    const { vendor_id, latitude, longitude } = req.body;
+    if (!vendor_id || latitude == null || longitude == null) return res.status(400).json({ error: 'vendor_id, latitude and longitude required' });
+    const url = process.env.CUSTOMER_BACKEND_LOCATION_URL; // e.g. https://customer.example.com/api/vendor-location
+    if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
+    const _fetch = await getFetch();
+    await _fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vendor_id, latitude, longitude })
+    });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('live-location forward error', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Customer (or sync) can POST an offer to this endpoint; we forward it to connected vendor SSE clients
+router.post('/offer', async (req, res) => {
+  try {
+    const { vendor_id, request_id, scrap_type, estimated_weight, latitude, longitude } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    // Forward to SSE clients
+    sendSse(vendor_id, 'pickup_offer', { request_id, scrap_type, estimated_weight, latitude, longitude, received_at: new Date().toISOString() });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('offer forward error', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Vendor accepts an offer; forward acceptance to customer backend
+router.post('/accept', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = process.env.CUSTOMER_BACKEND_ACCEPT_URL; // e.g. https://customer.example.com/api/pickups/accept
+    if (!url) return res.status(400).json({ error: 'Customer accept URL not configured' });
+    // Some customer backends use different key names (pickup_id, requestId, etc.).
+    // Sending aliases keeps this vendor backend compatible without changing the vendor app payload.
+    await forwardJson({
+      url,
+      payload: {
+        vendor_id,
+        vendorId: vendor_id,
+        request_id,
+        requestId: request_id,
+        pickup_id: request_id,
+        pickupId: request_id,
+      },
+    });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('accept forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'Accept failed' });
+  }
+});
+
+// Vendor rejects an offer; forward rejection to customer backend
+router.post('/reject', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = process.env.CUSTOMER_BACKEND_REJECT_URL; // e.g. https://customer.example.com/api/pickups/reject
+    if (!url) return res.status(400).json({ error: 'Customer reject URL not configured' });
+    await forwardJson({
+      url,
+      payload: {
+        vendor_id,
+        vendorId: vendor_id,
+        request_id,
+        requestId: request_id,
+        pickup_id: request_id,
+        pickupId: request_id,
+      },
+    });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('reject forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'Reject failed' });
+  }
+});
+
+// Vendor marks a pickup as completed; forward completion to customer backend
+router.post('/complete', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = process.env.CUSTOMER_BACKEND_COMPLETE_URL;
+    if (!url) return res.status(400).json({ error: 'Customer complete URL not configured' });
+    await forwardJson({
+      url,
+      payload: {
+        vendor_id,
+        vendorId: vendor_id,
+        request_id,
+        requestId: request_id,
+        pickup_id: request_id,
+        pickupId: request_id,
+      },
+    });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('complete forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'Complete failed' });
+  }
+});
+
+// Vendor availability (Available/Not Available)
+router.post('/availability', async (req, res) => {
+  try {
+    const { vendor_id, available } = req.body;
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    const url = process.env.CUSTOMER_BACKEND_AVAILABILITY_URL;
+    if (!url) {
+      // Still respond success so UI can operate locally.
+      return res.json({ success: true, forwarded: false });
+    }
+    await forwardJson({ url, payload: { vendor_id, available: !!available } });
+    return res.json({ success: true, forwarded: true });
+  } catch (err) {
+    console.error('availability forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'Availability update failed' });
+  }
+});
 
 router.get("/me", requireVendorSupabase, async (req, res) => {
   try {

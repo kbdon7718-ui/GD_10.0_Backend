@@ -16,6 +16,8 @@ import dashboardRoutes from "./routes/dashboard.js";
 import rokadiRoutes from "./routes/rokadi.js";
 import authAdminRoutes from "./routes/authAdmin.js";
 import vendorRoutes from "./routes/vendor.js";
+import pickupRoutes, { startPickupSync } from "./routes/pickup.js";
+import offerRoutes from "./routes/offer.js";
 
 
 
@@ -38,7 +40,15 @@ app.use(cors(corsOptions));
 // Express 5 (path-to-regexp v6) does not accept "*" as a path.
 // Use a regex to match all paths for preflight requests.
 app.options(/.*/, cors(corsOptions));
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      // Keep a copy of the raw request bytes for webhook/signature debugging.
+      // (Do not mutate buf; Express will continue parsing as normal.)
+      req.rawBody = buf;
+    },
+  })
+);
 
 // 🟢 Root Test (does not depend on DB)
 app.get("/", (req, res) => {
@@ -67,6 +77,15 @@ app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/truck", truckRoutes);
 app.use("/api/rokadi", rokadiRoutes);
 //app.use("/api/bank", bankRoutes);
+app.use("/api/pickup", pickupRoutes);
+app.use("/api/offer", offerRoutes);
+
+// Start optional background sync from customer Supabase if configured in .env
+try {
+  startPickupSync();
+} catch (e) {
+  console.error('Failed to start pickup sync', e);
+}
 
 app.use("/api/rates", ratesRoutes);
 
@@ -81,8 +100,9 @@ app.use((req, res) => {
   res.status(404).json({ error: "Route not found" });
 });
 
-// 🟢 Start Server
-const PORT = process.env.PORT || 5000;
+// 🔵 Start Server
+// Default to 3000 for local development to match frontend VITE_API_URL
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () =>
   console.log(`🚀 ScrapCo Backend running on port ${PORT}`)
 );

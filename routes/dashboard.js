@@ -111,6 +111,62 @@ router.get("/overview", async (req, res) => {
       [company_id, godown_id]
     );
 
+    // SCRAP BY MATERIAL (Month)
+    const scrapByMaterialMonthResult = await pool.query(
+      `SELECT mii.material, COALESCE(SUM(NULLIF(mii.weight::text,'')::numeric),0) AS weight
+      FROM maal_in_items mii
+      JOIN maal_in mi ON mi.id = mii.maal_in_id
+      WHERE mi.company_id = $1 AND mi.godown_id = $2 AND mi.date >= date_trunc('month', CURRENT_DATE)
+      GROUP BY mii.material ORDER BY mii.material`,
+      [company_id, godown_id]
+    );
+
+    // SCRAP BY MATERIAL (All Time)
+    const scrapByMaterialAllTimeResult = await pool.query(
+      `SELECT mii.material, COALESCE(SUM(NULLIF(mii.weight::text,'')::numeric),0) AS weight
+      FROM maal_in_items mii
+      JOIN maal_in mi ON mi.id = mii.maal_in_id
+      WHERE mi.company_id = $1 AND mi.godown_id = $2
+      GROUP BY mii.material ORDER BY mii.material`,
+      [company_id, godown_id]
+    );
+
+    // SCRAP BY SOURCE (vendor type) — Today
+    const scrapBySourceTodayResult = await pool.query(
+      `SELECT COALESCE(NULLIF(mi.source,''),'unknown') AS source,
+              COALESCE(SUM(NULLIF(mii.weight::text,'')::numeric),0) AS weight
+       FROM maal_in_items mii
+       JOIN maal_in mi ON mi.id = mii.maal_in_id
+       WHERE mi.company_id = $1 AND mi.godown_id = $2 AND mi.date::date = CURRENT_DATE
+       GROUP BY COALESCE(NULLIF(mi.source,''),'unknown')
+       ORDER BY COALESCE(NULLIF(mi.source,''),'unknown')`,
+      [company_id, godown_id]
+    );
+
+    // SCRAP BY SOURCE (vendor type) — Month
+    const scrapBySourceMonthResult = await pool.query(
+      `SELECT COALESCE(NULLIF(mi.source,''),'unknown') AS source,
+              COALESCE(SUM(NULLIF(mii.weight::text,'')::numeric),0) AS weight
+       FROM maal_in_items mii
+       JOIN maal_in mi ON mi.id = mii.maal_in_id
+       WHERE mi.company_id = $1 AND mi.godown_id = $2 AND mi.date >= date_trunc('month', CURRENT_DATE)
+       GROUP BY COALESCE(NULLIF(mi.source,''),'unknown')
+       ORDER BY COALESCE(NULLIF(mi.source,''),'unknown')`,
+      [company_id, godown_id]
+    );
+
+    // SCRAP BY SOURCE (vendor type) — All Time
+    const scrapBySourceAllTimeResult = await pool.query(
+      `SELECT COALESCE(NULLIF(mi.source,''),'unknown') AS source,
+              COALESCE(SUM(NULLIF(mii.weight::text,'')::numeric),0) AS weight
+       FROM maal_in_items mii
+       JOIN maal_in mi ON mi.id = mii.maal_in_id
+       WHERE mi.company_id = $1 AND mi.godown_id = $2
+       GROUP BY COALESCE(NULLIF(mi.source,''),'unknown')
+       ORDER BY COALESCE(NULLIF(mi.source,''),'unknown')`,
+      [company_id, godown_id]
+    );
+
     // EXPENSE ANALYTICS (MONTH)
     const expenseSummaryResult = await pool.query(
       `SELECT category, COUNT(*) AS payments, COALESCE(SUM(NULLIF(amount::text,'')::numeric),0) AS total
@@ -162,6 +218,11 @@ router.get("/overview", async (req, res) => {
           bank: safe(cashResult.rows[0]?.bank),
         },
         scrap_by_material: scrapByMaterialResult.rows || [],
+        scrap_by_material_month: scrapByMaterialMonthResult.rows || [],
+        scrap_by_material_all_time: scrapByMaterialAllTimeResult.rows || [],
+        scrap_by_source_today: scrapBySourceTodayResult.rows || [],
+        scrap_by_source_month: scrapBySourceMonthResult.rows || [],
+        scrap_by_source_all_time: scrapBySourceAllTimeResult.rows || [],
         expense_summary: expenseSummaryResult.rows.map((r) => ({
           category: r.category,
           payments: Number(r.payments),
