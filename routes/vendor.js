@@ -11,6 +11,73 @@ const router = express.Router();
 // Simple SSE subscription store: vendor_id -> Set of response objects
 const sseClients = new Map();
 
+// Pending offers store (in-memory)
+// vendor_id -> Array<{ request_id, ...offer, received_at, expires_at }>
+// This makes offers visible even if the vendor app wasn't connected to SSE at the time.
+const pendingOffers = new Map();
+
+function getOfferRequestId(offer) {
+  if (!offer) return null;
+  return offer.request_id || offer.requestId || offer.pickup_id || offer.pickupId || offer.id || null;
+}
+
+function computeOfferExpiryMs(offer) {
+  if (!offer) return null;
+
+  const expiresAt = offer.expires_at || offer.expiresAt;
+  if (expiresAt) {
+    const ms = Date.parse(String(expiresAt));
+    if (!Number.isNaN(ms)) return ms;
+  }
+
+  const ttlSeconds = offer.ttl_seconds ?? offer.ttlSeconds ?? offer.expires_in ?? offer.expiresIn;
+  if (ttlSeconds != null && ttlSeconds !== '') {
+    const s = Number(ttlSeconds);
+    if (Number.isFinite(s) && s > 0) return Date.now() + s * 1000;
+  }
+
+  // fallback: 60s from received_at
+  const receivedAt = offer.received_at || offer.receivedAt;
+  const base = receivedAt ? Date.parse(String(receivedAt)) : Date.now();
+  return (Number.isNaN(base) ? Date.now() : base) + 60 * 1000;
+}
+
+function prunePendingOffersForVendor(vendor_id) {
+  const key = String(vendor_id);
+  const arr = pendingOffers.get(key);
+  if (!Array.isArray(arr) || arr.length === 0) return [];
+
+  const now = Date.now();
+  const kept = arr.filter((o) => {
+    const exp = computeOfferExpiryMs(o);
+    return !exp || now <= exp;
+  });
+
+  if (kept.length) pendingOffers.set(key, kept);
+  else pendingOffers.delete(key);
+
+  return kept;
+}
+
+function addPendingOffer(vendor_id, offer) {
+  const key = String(vendor_id);
+  const id = getOfferRequestId(offer);
+  if (!id) return;
+
+  const existing = prunePendingOffersForVendor(key);
+  const withoutDup = existing.filter((o) => getOfferRequestId(o) !== id);
+  pendingOffers.set(key, [offer, ...withoutDup].slice(0, 20));
+}
+
+function removePendingOffer(vendor_id, request_id) {
+  const key = String(vendor_id);
+  const arr = pendingOffers.get(key);
+  if (!Array.isArray(arr) || arr.length === 0) return;
+  const next = arr.filter((o) => getOfferRequestId(o) !== String(request_id));
+  if (next.length) pendingOffers.set(key, next);
+  else pendingOffers.delete(key);
+}
+
 async function getFetch() {
   if (typeof fetch === 'function') return fetch;
   try {
@@ -87,6 +154,19 @@ router.get('/events', (req, res) => {
   });
 });
 
+// Vendor fetches pending offers (for when SSE was not connected)
+router.get('/pending-offers', (req, res) => {
+  try {
+    const vendor_id = req.query.vendor_id;
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    const offers = prunePendingOffersForVendor(vendor_id);
+    return res.json({ success: true, offers });
+  } catch (err) {
+    console.error('pending-offers error', err);
+    return res.status(500).json({ error: err?.message || 'Failed to load pending offers' });
+  }
+});
+
 // Vendor posts live location which this backend forwards to the customer system
 router.post('/live-location', async (req, res) => {
   try {
@@ -110,10 +190,21 @@ router.post('/live-location', async (req, res) => {
 // Customer (or sync) can POST an offer to this endpoint; we forward it to connected vendor SSE clients
 router.post('/offer', async (req, res) => {
   try {
-    const { vendor_id, request_id, scrap_type, estimated_weight, latitude, longitude } = req.body;
+    const { vendor_id, ...rest } = req.body || {};
+    const request_id = rest?.request_id || rest?.requestId || rest?.pickup_id || rest?.pickupId || rest?.id;
     if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+
+    // Keep all extra fields (customer_name, address, amount, etc.) if customer backend sends them.
+    // Avoid storing vendor_id inside the offer object.
+    const offer = {
+      ...rest,
+      request_id,
+      received_at: new Date().toISOString(),
+    };
+    // Persist for later retrieval
+    addPendingOffer(vendor_id, offer);
     // Forward to SSE clients
-    sendSse(vendor_id, 'pickup_offer', { request_id, scrap_type, estimated_weight, latitude, longitude, received_at: new Date().toISOString() });
+    sendSse(vendor_id, 'pickup_offer', offer);
     return res.json({ success: true });
   } catch (err) {
     console.error('offer forward error', err);
@@ -141,6 +232,8 @@ router.post('/accept', async (req, res) => {
         pickupId: request_id,
       },
     });
+
+    removePendingOffer(vendor_id, request_id);
     return res.json({ success: true });
   } catch (err) {
     console.error('accept forward error', err);
@@ -166,10 +259,72 @@ router.post('/reject', async (req, res) => {
         pickupId: request_id,
       },
     });
+
+    removePendingOffer(vendor_id, request_id);
     return res.json({ success: true });
   } catch (err) {
     console.error('reject forward error', err);
     return res.status(err?.status || 500).json({ error: err?.message || 'Reject failed' });
+  }
+});
+
+// Vendor status update: on the way
+router.post('/on-the-way', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = process.env.CUSTOMER_BACKEND_ON_THE_WAY_URL;
+    if (!url) return res.status(400).json({ error: 'Customer on-the-way URL not configured' });
+
+    await forwardJson({
+      url,
+      payload: {
+        vendor_id,
+        vendorId: vendor_id,
+        request_id,
+        requestId: request_id,
+        pickup_id: request_id,
+        pickupId: request_id,
+        status: 'on_the_way',
+        pickup_status: 'on_the_way',
+        pickupStatus: 'on_the_way',
+      },
+    });
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('on-the-way forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'On-the-way failed' });
+  }
+});
+
+// Vendor status update: pickup done
+router.post('/pickup-done', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body;
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = process.env.CUSTOMER_BACKEND_PICKUP_DONE_URL;
+    if (!url) return res.status(400).json({ error: 'Customer pickup-done URL not configured' });
+
+    await forwardJson({
+      url,
+      payload: {
+        vendor_id,
+        vendorId: vendor_id,
+        request_id,
+        requestId: request_id,
+        pickup_id: request_id,
+        pickupId: request_id,
+        status: 'pickup_done',
+        pickup_status: 'pickup_done',
+        pickupStatus: 'pickup_done',
+      },
+    });
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('pickup-done forward error', err);
+    return res.status(err?.status || 500).json({ error: err?.message || 'Pickup-done failed' });
   }
 });
 
