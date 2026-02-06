@@ -140,15 +140,29 @@ router.get('/events', (req, res) => {
   const vendor_id = req.query.vendor_id;
   if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  // no-transform helps prevent proxies from buffering SSE
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  // Allow cross-origin SSE from deployed frontend
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  // Disable proxy buffering where supported
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+
+  // Send an initial comment so the client sees an open stream quickly.
+  try { res.write(':ok\n\n'); } catch (_e) {}
 
   const set = sseClients.get(String(vendor_id)) || new Set();
   set.add(res);
   sseClients.set(String(vendor_id), set);
 
+  // Keep-alive ping to avoid idle timeouts on mobile/proxies.
+  const heartbeat = setInterval(() => {
+    try { res.write(':keep-alive\n\n'); } catch (_e) {}
+  }, 25_000);
+
   req.on('close', () => {
+    clearInterval(heartbeat);
     set.delete(res);
     if (set.size === 0) sseClients.delete(String(vendor_id));
   });
