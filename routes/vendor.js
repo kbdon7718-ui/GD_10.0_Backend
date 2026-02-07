@@ -3,6 +3,7 @@ import { pool } from "../config/db.js";
 import { requireVendorSupabase } from "../middleware/requireVendorSupabase.js";
 import dotenv from "dotenv";
 import { createHmac } from "crypto";
+import { getVapidPublicKey, sendPushToVendor, upsertVendorPushSubscription } from '../utils/pushNotifications.js';
 
 dotenv.config();
 
@@ -202,6 +203,26 @@ router.get('/pending-offers', (req, res) => {
   }
 });
 
+// Push notifications (Web Push)
+router.get('/push/public-key', (req, res) => {
+  const key = getVapidPublicKey();
+  if (!key) return res.status(400).json({ error: 'VAPID_PUBLIC_KEY not configured' });
+  return res.json({ success: true, publicKey: key });
+});
+
+router.post('/push/subscribe', async (req, res) => {
+  try {
+    const { vendor_id, subscription } = req.body || {};
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    if (!subscription) return res.status(400).json({ error: 'subscription required' });
+    await upsertVendorPushSubscription({ vendor_id, subscription });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('push subscribe error', err);
+    return res.status(500).json({ error: err?.message || 'Failed to subscribe' });
+  }
+});
+
 // Vendor posts live location which this backend forwards to the customer system
 router.post('/live-location', async (req, res) => {
   try {
@@ -240,6 +261,23 @@ router.post('/offer', async (req, res) => {
     addPendingOffer(vendor_id, offer);
     // Forward to SSE clients
     sendSse(vendor_id, 'pickup_offer', offer);
+
+    // Trigger push notification (if the vendor subscribed)
+    try {
+      const scrap = offer?.scrap_type || offer?.scrapType || 'scrap';
+      const qty = offer?.estimated_quantity ?? offer?.estimated_weight ?? offer?.estimatedWeight ?? '';
+      const body = qty ? `${scrap} • Qty: ${qty}` : String(scrap);
+      await sendPushToVendor({
+        vendor_id,
+        title: 'New pickup offer',
+        body,
+        url: '/?tab=pickup',
+        data: { request_id: offer.request_id },
+      });
+    } catch (_e) {
+      // Ignore push failures; SSE + pending offers still work.
+    }
+
     return res.json({ success: true });
   } catch (err) {
     console.error('offer forward error', err);
