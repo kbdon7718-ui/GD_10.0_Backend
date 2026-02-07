@@ -22,8 +22,8 @@ export async function handleOfferPost(req, res) {
 
   try {
     const _fetch = await getFetch();
-    // Use the actual bound port when possible (avoids env/frontend port mismatches in dev)
-    const port = req?.socket?.localPort || process.env.PORT || 3000;
+    // Use the app's listen port (Render sets PORT). Using req.socket.localPort can be unreliable behind proxies.
+    const port = process.env.PORT || 3000;
     const url = `http://127.0.0.1:${port}/api/vendor/offer`;
 
     const forwardResp = await _fetch(url, {

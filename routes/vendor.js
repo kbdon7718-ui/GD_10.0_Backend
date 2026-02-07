@@ -102,6 +102,26 @@ function signBodyHex(rawBodyString) {
   return createHmac('sha256', secret).update(rawBodyString).digest('hex');
 }
 
+async function getVendorEnrichment(vendor_id) {
+  if (!vendor_id) return {};
+  try {
+    const vendorRes = await pool.query(
+      'SELECT id AS vendor_id, name AS vendor_name, vendor_type FROM vendors WHERE id = $1 LIMIT 1',
+      [vendor_id]
+    );
+    if (vendorRes.rowCount === 0) return {};
+    const row = vendorRes.rows[0] || {};
+    return {
+      vendor_name: row.vendor_name,
+      vendorName: row.vendor_name,
+      vendor_type: row.vendor_type,
+      vendorType: row.vendor_type,
+    };
+  } catch (_e) {
+    return {};
+  }
+}
+
 async function forwardJson({ url, payload }) {
   const _fetch = await getFetch();
   const body = JSON.stringify(payload);
@@ -130,7 +150,8 @@ async function forwardJson({ url, payload }) {
     const e = new Error(
       `Customer backend error ${resp.status} at ${url}: ${safeTxt || 'Unknown error'} (sent: ${safeBody})`
     );
-    e.status = 502;
+    // Preserve the upstream HTTP status (409, 400, etc.) so the client can react appropriately.
+    e.status = resp.status;
     throw e;
   }
 }
@@ -184,7 +205,7 @@ router.get('/pending-offers', (req, res) => {
 // Vendor posts live location which this backend forwards to the customer system
 router.post('/live-location', async (req, res) => {
   try {
-    const { vendor_id, latitude, longitude } = req.body;
+    const { vendor_id, latitude, longitude, offer_url } = req.body;
     if (!vendor_id || latitude == null || longitude == null) return res.status(400).json({ error: 'vendor_id, latitude and longitude required' });
     const url = process.env.CUSTOMER_BACKEND_LOCATION_URL; // e.g. https://customer.example.com/api/vendor-location
     if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
@@ -192,7 +213,7 @@ router.post('/live-location', async (req, res) => {
     await _fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ vendor_id, latitude, longitude })
+      body: JSON.stringify({ vendor_id, latitude, longitude, ...(offer_url ? { offer_url } : {}) })
     });
     return res.json({ success: true });
   } catch (err) {
@@ -233,6 +254,7 @@ router.post('/accept', async (req, res) => {
     if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
     const url = process.env.CUSTOMER_BACKEND_ACCEPT_URL; // e.g. https://customer.example.com/api/pickups/accept
     if (!url) return res.status(400).json({ error: 'Customer accept URL not configured' });
+    const enrich = await getVendorEnrichment(vendor_id);
     // Some customer backends use different key names (pickup_id, requestId, etc.).
     // Sending aliases keeps this vendor backend compatible without changing the vendor app payload.
     await forwardJson({
@@ -240,6 +262,7 @@ router.post('/accept', async (req, res) => {
       payload: {
         vendor_id,
         vendorId: vendor_id,
+        ...enrich,
         request_id,
         requestId: request_id,
         pickup_id: request_id,
@@ -262,11 +285,13 @@ router.post('/reject', async (req, res) => {
     if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
     const url = process.env.CUSTOMER_BACKEND_REJECT_URL; // e.g. https://customer.example.com/api/pickups/reject
     if (!url) return res.status(400).json({ error: 'Customer reject URL not configured' });
+    const enrich = await getVendorEnrichment(vendor_id);
     await forwardJson({
       url,
       payload: {
         vendor_id,
         vendorId: vendor_id,
+        ...enrich,
         request_id,
         requestId: request_id,
         pickup_id: request_id,
@@ -290,11 +315,14 @@ router.post('/on-the-way', async (req, res) => {
     const url = process.env.CUSTOMER_BACKEND_ON_THE_WAY_URL;
     if (!url) return res.status(400).json({ error: 'Customer on-the-way URL not configured' });
 
+    const enrich = await getVendorEnrichment(vendor_id);
+
     await forwardJson({
       url,
       payload: {
         vendor_id,
         vendorId: vendor_id,
+        ...enrich,
         request_id,
         requestId: request_id,
         pickup_id: request_id,
@@ -320,11 +348,14 @@ router.post('/pickup-done', async (req, res) => {
     const url = process.env.CUSTOMER_BACKEND_PICKUP_DONE_URL;
     if (!url) return res.status(400).json({ error: 'Customer pickup-done URL not configured' });
 
+    const enrich = await getVendorEnrichment(vendor_id);
+
     await forwardJson({
       url,
       payload: {
         vendor_id,
         vendorId: vendor_id,
+        ...enrich,
         request_id,
         requestId: request_id,
         pickup_id: request_id,
@@ -349,11 +380,13 @@ router.post('/complete', async (req, res) => {
     if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
     const url = process.env.CUSTOMER_BACKEND_COMPLETE_URL;
     if (!url) return res.status(400).json({ error: 'Customer complete URL not configured' });
+    const enrich = await getVendorEnrichment(vendor_id);
     await forwardJson({
       url,
       payload: {
         vendor_id,
         vendorId: vendor_id,
+        ...enrich,
         request_id,
         requestId: request_id,
         pickup_id: request_id,
