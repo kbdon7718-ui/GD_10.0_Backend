@@ -18,6 +18,7 @@ import authAdminRoutes from "./routes/authAdmin.js";
 import vendorRoutes from "./routes/vendor.js";
 import pickupRoutes, { startPickupSync } from "./routes/pickup.js";
 import offerRoutes from "./routes/offer.js";
+import aiRoutes from "./routes/ai.js";
 
 
 
@@ -79,6 +80,7 @@ app.use("/api/rokadi", rokadiRoutes);
 //app.use("/api/bank", bankRoutes);
 app.use("/api/pickup", pickupRoutes);
 app.use("/api/offer", offerRoutes);
+app.use("/api/ai", aiRoutes);
 
 // Start optional background sync from customer Supabase if configured in .env
 try {
