@@ -68,6 +68,7 @@ const routeProbes = [
   ["rates", "get", "/api/rates/global"],
   ["admin", "get", "/api/admin/me"],
   ["vendor", "get", "/api/vendor/me"],
+  ["partner", "post", "/api/partner/apply"],
 ];
 
 function sourceFiles(root) {

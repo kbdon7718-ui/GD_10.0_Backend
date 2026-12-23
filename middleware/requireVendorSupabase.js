@@ -36,7 +36,11 @@ async function getVendorProfileByUserId(accessToken, userId) {
     .eq("user_id", userId)
     .maybeSingle();
 
-  if (byUserId.error) throw byUserId.error;
+  // This schema has no profiles.user_id column; that just means "no profile".
+  if (byUserId.error) {
+    if (/user_id|column|42703/i.test(`${byUserId.error.message} ${byUserId.error.code}`)) return null;
+    throw byUserId.error;
+  }
   return byUserId.data || null;
 }
 
@@ -60,7 +64,7 @@ export async function requireVendorSupabase(req, res, next) {
     const profile = await getVendorProfileByUserId(token, user.id);
 
     if (!profile) {
-      return res.status(403).json({ success: false, error: "Profile not found" });
+      return res.status(403).json({ success: false, error: "Your account does not have vendor access yet" });
     }
 
     const role = String(profile.role || "").toLowerCase();

@@ -14,6 +14,7 @@ import bankRoutes from "./routes/bank.js";
 import rokadiRoutes from "./routes/rokadi.js";
 import authAdminRoutes from "./routes/authAdmin.js";
 import vendorRoutes from "./routes/vendor.js";
+import partnerRoutes from "./routes/partner.js";
 import pickupRoutes, { startPickupSync } from "./routes/pickup.js";
 import offerRoutes from "./routes/offer.js";
 import aiRoutes from "./routes/ai.js";
@@ -45,6 +46,8 @@ const routeMounts = Object.freeze([
   { domain: "rates", path: "/api/rates", handlers: [ratesRoutes] },
   { domain: "admin", path: "/api/admin", handlers: [authAdminRoutes] },
   { domain: "vendor", path: "/api/vendor", handlers: [requireVendorRouteAccess, vendorRoutes] },
+  // Public vendor sign-up; staff review routes check PARTNER_ADMIN_SECRET.
+  { domain: "partner", path: "/api/partner", handlers: [partnerRoutes] },
 ]);
 
 export const RETAINED_ROUTE_MOUNTS = Object.freeze(

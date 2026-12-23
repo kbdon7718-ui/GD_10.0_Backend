@@ -61,6 +61,7 @@ describe("protected route guard placement", () => {
       { domain: "rates", path: "/api/rates" },
       { domain: "admin", path: "/api/admin" },
       { domain: "vendor", path: "/api/vendor" },
+      { domain: "partner", path: "/api/partner" },
     ]);
   });
 });
