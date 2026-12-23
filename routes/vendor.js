@@ -124,11 +124,23 @@ async function getVendorEnrichment(vendor_id) {
     );
     if (vendorRes.rowCount === 0) return {};
     const row = vendorRes.rows[0] || {};
+    // The vendor's login phone lets the customer call their pickup partner.
+    let phone = null;
+    try {
+      const phoneRes = await pool.query(
+        "SELECT phone FROM profiles WHERE vendor_id = $1 AND phone IS NOT NULL AND phone <> '' ORDER BY created_at ASC LIMIT 1",
+        [vendor_id]
+      );
+      phone = phoneRes.rows?.[0]?.phone || null;
+    } catch (_e) {
+      phone = null;
+    }
     return {
       vendor_name: row.vendor_name,
       vendorName: row.vendor_name,
       vendor_type: row.vendor_type,
       vendorType: row.vendor_type,
+      ...(phone ? { vendor_phone: phone, vendorPhone: phone } : {}),
     };
   } catch (_e) {
     return {};
