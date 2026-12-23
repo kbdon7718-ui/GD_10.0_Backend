@@ -1,21 +1,32 @@
 // Transactional e-mail (vendor application received / approved / rejected).
 //
-// Uses SMTP so any provider works: Gmail (App Password), Zoho, Brevo, Resend
-// SMTP, etc. Configure in backend/.env:
-//   SMTP_HOST=smtp.gmail.com
-//   SMTP_PORT=465
-//   SMTP_USER=you@gmail.com
-//   SMTP_PASS=<16-character app password>
+// Configure ONE provider in backend/.env (see provider() below) plus:
 //   MAIL_FROM="ScrapCo Partners <you@gmail.com>"
-// When SMTP is not configured, sendMail() resolves { sent: false } so the
-// calling flow still succeeds; staff see in the admin panel that no e-mail went out.
+// When nothing is configured or sending fails, sendMail() resolves
+// { sent: false } within ~12 s, so the calling flow still succeeds; staff see
+// in the admin panel that no e-mail went out.
 
 import nodemailer from "nodemailer";
 
+// Providers, in order of preference:
+//   BREVO_API_KEY   - Brevo HTTPS API (free 300/day; works on hosts that block SMTP)
+//   RESEND_API_KEY  - Resend HTTPS API (needs a verified sending domain)
+//   SMTP_*          - any SMTP server. NOTE: Render free web services block
+//                     outbound ports 25/465/587, so SMTP only works there on
+//                     port 2525 (e.g. Brevo SMTP) or on a paid instance.
+const MAIL_TIMEOUT_MS = 10000;
+
 let transporter = null;
 
+function provider() {
+  if (process.env.BREVO_API_KEY) return "brevo";
+  if (process.env.RESEND_API_KEY) return "resend";
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) return "smtp";
+  return null;
+}
+
 export function isMailConfigured() {
-  return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+  return Boolean(provider());
 }
 
 function getTransporter() {
@@ -26,8 +37,53 @@ function getTransporter() {
     port,
     secure: port === 465,
     auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    // Never let a blocked/slow mail server hang the request that sends it.
+    connectionTimeout: MAIL_TIMEOUT_MS,
+    greetingTimeout: MAIL_TIMEOUT_MS,
+    socketTimeout: MAIL_TIMEOUT_MS,
   });
   return transporter;
+}
+
+/** "ScrapCo Partners <a@b.com>" -> { name, email } */
+function parseFrom(value) {
+  const raw = String(value || process.env.SMTP_USER || "").trim();
+  const match = raw.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+  if (match) return { name: match[1].trim() || "ScrapCo", email: match[2].trim() };
+  return { name: "ScrapCo", email: raw };
+}
+
+async function postJson(url, headers, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json", ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(MAIL_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status} ${detail.slice(0, 200)}`);
+  }
+}
+
+async function deliver({ to, subject, text, html }) {
+  const from = parseFrom(process.env.MAIL_FROM);
+  const kind = provider();
+  if (kind === "brevo") {
+    return postJson(
+      "https://api.brevo.com/v3/smtp/email",
+      { "api-key": process.env.BREVO_API_KEY },
+      { sender: from, to: [{ email: to }], subject, textContent: text, htmlContent: html || `<pre>${text}</pre>` }
+    );
+  }
+  if (kind === "resend") {
+    return postJson(
+      "https://api.resend.com/emails",
+      { Authorization: `Bearer ${process.env.RESEND_API_KEY}` },
+      { from: `${from.name} <${from.email}>`, to: [to], subject, text, html }
+    );
+  }
+  return getTransporter().sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject, text, html });
 }
 
 const escapeHtml = (value) =>
@@ -60,17 +116,15 @@ ${body}${cta}
 export async function sendMail({ to, subject, text, html }) {
   if (!to) return { sent: false, reason: "no_recipient" };
   if (!isMailConfigured()) {
-    console.warn(`[mail] SMTP not configured; skipped "${subject}" to ${to}`);
-    return { sent: false, reason: "smtp_not_configured" };
+    console.warn(`[mail] e-mail not configured; skipped "${subject}" to ${to}`);
+    return { sent: false, reason: "mail_not_configured" };
   }
   try {
-    await getTransporter().sendMail({
-      from: process.env.MAIL_FROM || process.env.SMTP_USER,
-      to,
-      subject,
-      text,
-      html,
-    });
+    // Hard ceiling on top of the per-transport timeouts.
+    await Promise.race([
+      deliver({ to, subject, text, html }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("mail timeout")), MAIL_TIMEOUT_MS + 2000)),
+    ]);
     return { sent: true };
   } catch (err) {
     console.error(`[mail] failed "${subject}" to ${to}:`, err?.message || err);
