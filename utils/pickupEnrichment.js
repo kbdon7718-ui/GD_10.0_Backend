@@ -329,3 +329,76 @@ export async function normalizeOffer(offer) {
 }
 
 export { firstText, toNumber, pickItems };
+
+// ---------------------------------------------------------------------------
+// Vendor's own pickups (source of truth: the customer system)
+// ---------------------------------------------------------------------------
+
+const STATUS_MAP = {
+  ASSIGNED: "assigned",
+  ON_THE_WAY: "on_the_way",
+  COMPLETED: "completed",
+  CANCELLED: "cancelled",
+};
+
+function toVendorPickup(row, profile) {
+  const items = Array.isArray(row?.pickup_items) ? row.pickup_items : [];
+  const names = [...new Set(items.map((it) => firstText(it?.scrap_types?.name)).filter(Boolean))];
+  const qtys = items.map((it) => toNumber(it?.estimated_quantity)).filter((n) => n != null);
+  return {
+    request_id: String(row.id),
+    status: STATUS_MAP[String(row.status || "").toUpperCase()] || String(row.status || "").toLowerCase(),
+    scrap_type: names.join(", ") || null,
+    scrap_types: names,
+    pickup_items: items.map((it) => ({
+      scrap_type_name: firstText(it?.scrap_types?.name) || null,
+      estimated_quantity: toNumber(it?.estimated_quantity),
+      actual_weight: toNumber(it?.actual_weight),
+    })),
+    estimated_quantity: qtys.length ? qtys.reduce((a, b) => a + b, 0) : null,
+    customer_name: profileName(profile) || null,
+    customer_email: firstText(profile?.email) || null,
+    customer_phone: firstText(profile?.phone) || null,
+    address: firstText(row.address) || null,
+    time_slot: firstText(row.time_slot) || null,
+    latitude: toNumber(row.latitude),
+    longitude: toNumber(row.longitude),
+    created_at: row.created_at || null,
+    completed_at: row.completed_at || null,
+    cancelled_at: row.cancelled_at || null,
+    cancel_reason: firstText(row.cancel_reason, row.cancel_note) || null,
+  };
+}
+
+/**
+ * Pickups assigned to this vendor in the customer system.
+ * Returns { active, history, available } where `available` is false when the
+ * customer project cannot be read (missing service-role key / unreachable).
+ */
+export async function listVendorPickups(vendorId, { historyLimit = 50 } = {}) {
+  const empty = { active: [], history: [], available: false };
+  if (!vendorId || !customerConfig()) return empty;
+  const ref = encodeURIComponent(String(vendorId));
+  const select = encodeURIComponent("*,pickup_items(estimated_quantity,actual_weight,scrap_types(name))");
+
+  let [activeRows, historyRows] = await Promise.all([
+    customerGet(`/rest/v1/pickups?assigned_vendor_ref=eq.${ref}&status=in.(ASSIGNED,ON_THE_WAY)&select=${select}&order=created_at.desc&limit=100`),
+    customerGet(`/rest/v1/pickups?assigned_vendor_ref=eq.${ref}&status=in.(COMPLETED,CANCELLED)&select=${select}&order=created_at.desc&limit=${Number(historyLimit) || 50}`),
+  ]);
+  // Databases without the ON_THE_WAY status reject the whole filter.
+  if (!Array.isArray(activeRows)) {
+    activeRows = await customerGet(`/rest/v1/pickups?assigned_vendor_ref=eq.${ref}&status=eq.ASSIGNED&select=${select}&order=created_at.desc&limit=100`);
+  }
+  if (!Array.isArray(activeRows) || !Array.isArray(historyRows)) return empty;
+
+  const customerIds = [...new Set([...activeRows, ...historyRows].map((r) => r.customer_id).filter(Boolean))];
+  const profiles = new Map();
+  if (customerIds.length) {
+    const ids = customerIds.map((id) => encodeURIComponent(String(id))).join(",");
+    const rows = await customerGet(`/rest/v1/profiles?id=in.(${ids})&select=id,full_name,email,phone`);
+    for (const p of Array.isArray(rows) ? rows : []) profiles.set(String(p.id), p);
+  }
+
+  const map = (rows) => rows.map((r) => toVendorPickup(r, profiles.get(String(r.customer_id))));
+  return { active: map(activeRows), history: map(historyRows), available: true };
+}

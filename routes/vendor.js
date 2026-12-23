@@ -3,9 +3,23 @@ import { pool } from "../config/db.js";
 import { requireVendorSupabase } from "../middleware/requireVendorSupabase.js";
 import { createHmac } from "crypto";
 import { getVapidPublicKey, sendPushToVendor, upsertVendorPushSubscription } from '../utils/pushNotifications.js';
-import { normalizeOffer } from '../utils/pickupEnrichment.js';
+import { listVendorPickups, normalizeOffer } from '../utils/pickupEnrichment.js';
 
 const router = express.Router();
+
+// A signed-in vendor may only act as themselves. requireVendorRouteAccess has
+// already resolved req.vendorProfile for every non-public route; pin vendor_id
+// to it so a client cannot read or accept another vendor's offers.
+router.use((req, res, next) => {
+  const own = req.vendorProfile?.vendor_id ? String(req.vendorProfile.vendor_id) : null;
+  if (!own) return next();
+  const claimed = req.body?.vendor_id ?? req.query?.vendor_id;
+  if (claimed != null && claimed !== '' && String(claimed) !== own) {
+    return res.status(403).json({ success: false, error: 'You can only act on your own vendor account' });
+  }
+  if (req.body && typeof req.body === 'object') req.body.vendor_id = own;
+  next();
+});
 
 // Simple SSE subscription store: vendor_id -> Set of response objects
 const sseClients = new Map();
@@ -157,7 +171,7 @@ async function forwardJson({ url, payload }) {
 
 // SSE endpoint for vendor clients to receive offers
 router.get('/events', (req, res) => {
-  const vendor_id = req.query.vendor_id;
+  const vendor_id = req.vendorProfile?.vendor_id || req.query.vendor_id;
   if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
   res.setHeader('Content-Type', 'text/event-stream');
   // no-transform helps prevent proxies from buffering SSE
@@ -191,7 +205,7 @@ router.get('/events', (req, res) => {
 // Vendor fetches pending offers (for when SSE was not connected)
 router.get('/pending-offers', (req, res) => {
   try {
-    const vendor_id = req.query.vendor_id;
+    const vendor_id = req.vendorProfile?.vendor_id || req.query.vendor_id;
     if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
     const offers = prunePendingOffersForVendor(vendor_id);
     return res.json({ success: true, offers });
@@ -473,6 +487,20 @@ router.post('/availability', async (req, res) => {
   } catch (err) {
     console.error('availability forward error', err);
     return res.status(err?.status || 500).json({ error: err?.message || 'Availability update failed' });
+  }
+});
+
+// The vendor's accepted (active) and finished (history) pickups, read from the
+// customer system so they are correct on every device and after reloads.
+router.get('/pickups', async (req, res) => {
+  try {
+    const vendor_id = req.vendorProfile?.vendor_id || req.query.vendor_id;
+    if (!vendor_id) return res.status(400).json({ success: false, error: 'vendor_id required' });
+    const result = await listVendorPickups(vendor_id);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('vendor pickups error', err);
+    return res.status(500).json({ success: false, error: 'Failed to load pickups' });
   }
 });
 
