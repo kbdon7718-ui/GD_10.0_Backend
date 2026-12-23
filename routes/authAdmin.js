@@ -45,6 +45,11 @@ function normalizePhone(value) {
   return phone || null;
 }
 
+async function defaultGodownId() {
+  const result = await pool.query("SELECT id FROM godowns ORDER BY created_at ASC LIMIT 1");
+  return result.rows?.[0]?.id || null;
+}
+
 router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
   try {
     if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -59,14 +64,17 @@ router.post("/users", requireAdminOrOwnerSupabase, async (req, res) => {
     const phone = normalizePhone(req.body?.phone);
     const password = String(req.body?.password || "");
     const vendorId = req.body?.vendor_id ? String(req.body.vendor_id) : null;
-    const godownId = req.body?.godown_id ? String(req.body.godown_id) : null;
+    // Owners and managers always belong to a godown; use the default one when none is given.
+    const godownId = role === "godam"
+      ? (req.body?.godown_id ? String(req.body.godown_id) : await defaultGodownId())
+      : null;
 
     if (!password || password.length < 8) {
       return res.status(400).json({ success: false, error: "Password must be at least 8 characters" });
     }
 
-    if (!email && !phone) {
-      return res.status(400).json({ success: false, error: "Provide at least one of email or phone" });
+    if (!email) {
+      return res.status(400).json({ success: false, error: "Email address is required" });
     }
 
     if (!role) {
@@ -170,8 +178,8 @@ router.patch("/users/:id", requireAdminOrOwnerSupabase, async (req, res) => {
     const nextEmail = emailIncoming !== undefined ? (normalizeEmail(emailIncoming) || current.email) : current.email;
     const nextPhone = phoneIncoming !== undefined ? (normalizePhone(phoneIncoming) || current.phone) : current.phone;
 
-    if (!nextEmail && !nextPhone) {
-      return res.status(400).json({ success: false, error: "Provide at least one of email or phone" });
+    if (!nextEmail) {
+      return res.status(400).json({ success: false, error: "Email address is required" });
     }
 
     let nextVendorId = current.vendor_id;
@@ -182,7 +190,9 @@ router.patch("/users/:id", requireAdminOrOwnerSupabase, async (req, res) => {
       nextVendorId = null;
     }
 
-    const nextGodownId = godownIncoming !== undefined ? (godownIncoming ? String(godownIncoming) : null) : current.godown_id;
+    let nextGodownId = godownIncoming !== undefined ? (godownIncoming ? String(godownIncoming) : null) : current.godown_id;
+    if (nextRole === "godam" && !nextGodownId) nextGodownId = await defaultGodownId();
+    if (nextRole !== "godam") nextGodownId = null;
 
     const supabaseAdmin = getSupabaseAdminClient();
 
@@ -297,9 +307,11 @@ router.get("/profiles", requireAdminOrOwnerSupabase, async (req, res) => {
         p.godown_id,
         p.created_at,
         v.name AS vendor_name,
-        v.vendor_type
+        v.vendor_type,
+        g.name AS godown_name
       FROM profiles p
       LEFT JOIN vendors v ON v.id = p.vendor_id
+      LEFT JOIN godowns g ON g.id = p.godown_id
       ORDER BY p.role ASC, p.email NULLS LAST, p.phone NULLS LAST
       LIMIT $1
       `,

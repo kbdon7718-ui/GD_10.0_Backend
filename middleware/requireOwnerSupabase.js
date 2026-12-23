@@ -44,8 +44,13 @@ export async function requireOwnerSupabase(req, res, next) {
     const role = String(roleRaw || "").toLowerCase();
     const effectiveRole = role === "godam" ? "owner" : role;
 
-    if (effectiveRole !== "owner") {
-      return res.status(403).json({ success: false, error: "Owner access required" });
+    // This is the business-operation guard. Managers have the same business
+    // section access as owners, while admin and vendor accounts do not.
+    if (effectiveRole !== "owner" && effectiveRole !== "manager") {
+      return res.status(403).json({
+        success: false,
+        error: "Owner/Manager access required",
+      });
     }
 
     req.authUser = user;

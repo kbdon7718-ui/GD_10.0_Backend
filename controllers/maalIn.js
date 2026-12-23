@@ -1,94 +1,59 @@
-import { pool } from "../db/pool.js";
+import * as maalInModel from "../models/maalInModel.js";
+import { ValidationError } from "../middleware/errorHandler.js";
 
-// ADD MAAL IN
-export const addMaalIn = async (req, res) => {
-  try {
-    const {
-      company_id,
-      godown_id,
-      date,
-      feriwala_name,
-      scrap_details,
-      total_weight,
-      total_price,
-      payment_mode,
-      amount_paid,
-      balance,
-      notes,
-      created_by,
-    } = req.body;
-
-    const query = `
-      INSERT INTO maal_in
-      (company_id, godown_id, date, feriwala_name, scrap_details,
-       total_weight, total_price, payment_mode, amount_paid, balance,
-       notes, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-      RETURNING *;
-    `;
-
-    const values = [
-      company_id,
-      godown_id,
-      date,
-      feriwala_name,
-      scrap_details,
-      total_weight,
-      total_price,
-      payment_mode,
-      amount_paid,
-      balance,
-      notes,
-      created_by,
-    ];
-
-    const { rows } = await pool.query(query, values);
-    res.json({ success: true, maal: rows[0] });
-  } catch (err) {
-    console.error("ADD MAAL ERROR:", err);
-    res.status(500).json({ success: false, message: err.message });
+function normalizeItems(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ValidationError("Items array required");
   }
-};
+  return items.map((item, index) => {
+    if (!item || typeof item !== "object") {
+      throw new ValidationError(`items[${index}] must be an object`);
+    }
+    const material = String(item.material ?? "").trim();
+    const weight = Number(item.weight);
+    const rate = Number(item.rate);
+    const amount = Number(item.amount);
+    if (!material || ![weight, rate, amount].every(Number.isFinite)) {
+      throw new ValidationError(
+        `items[${index}] requires material and numeric weight, rate, amount`
+      );
+    }
+    return { material, weight, rate, amount };
+  });
+}
 
-// LIST MAAL IN BY DATE
-export const listMaalIn = async (req, res) => {
+export async function createMaalIn(req, res, next) {
   try {
-    const { company_id, godown_id, date } = req.query;
+    const maal_in = await maalInModel.createMaalIn(req.body);
+    res.status(201).json({ success: true, data: { maal_in } });
+  } catch (err) { next(err); }
+}
 
-    const { rows } = await pool.query(
-      `SELECT * FROM maal_in
-       WHERE company_id=$1 AND godown_id=$2 AND date=$3
-       ORDER BY created_at DESC`,
-      [company_id, godown_id, date]
-    );
-
-    res.json({ success: true, maal_in: rows });
-  } catch (err) {
-    console.error("LIST MAAL ERROR:", err);
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// SUMMARY
-export const maalSummary = async (req, res) => {
+export async function addMaalInItems(req, res, next) {
   try {
-    const { company_id, godown_id, start_date, end_date } = req.query;
+    const result = await maalInModel.addItems(req.params.id, normalizeItems(req.body?.items));
+    res.json({ success: true, data: {
+      ...result, message: "Items added, total updated & hisab adjusted",
+    } });
+  } catch (err) { next(err); }
+}
 
-    const { rows } = await pool.query(
-      `SELECT
-         SUM(total_weight) AS total_weight,
-         SUM(total_price) AS total_price,
-         SUM(amount_paid) AS total_paid,
-         SUM(balance) AS total_balance
-       FROM maal_in
-       WHERE company_id=$1 AND godown_id=$2
-         AND date BETWEEN $3 AND $4`,
-      [company_id, godown_id, start_date, end_date]
-    );
+export async function listMaalIn(req, res, next) {
+  try {
+    const maal_in = await maalInModel.listMaalIn(req.query);
+    res.json({ success: true, data: { maal_in } });
+  } catch (err) { next(err); }
+}
+export async function getMaalIn(req, res, next) {
+  try {
+    const result = await maalInModel.getMaalIn(req.params.id);
+    res.json({ success: true, data: result });
+  } catch (err) { next(err); }
+}
 
-    res.json({ success: true, summary: rows[0] });
-  } catch (err) {
-    console.error("SUMMARY ERROR:", err);
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
+export async function approveMaalIn(req, res, next) {
+  try {
+    const maal_in = await maalInModel.approveMaalIn(req.params.id, req.body);
+    res.json({ success: true, data: { maal_in } });
+  } catch (err) { next(err); }
+}

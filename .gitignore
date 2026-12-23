@@ -34,3 +34,6 @@ build/
 pids
 *.pid
 *.seed
+
+# Local safety backups of database rows
+db/backups/

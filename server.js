@@ -1,7 +1,17 @@
-import express from "express";
-import cors from "cors";
-import dotenv from "dotenv";
+import "dotenv/config";
 
-dotenv.config();
+import { requireEnv } from "./config/requireEnv.js";
 
-import "./index.js";
+// Validate configuration before importing the application (which initializes routes,
+// database clients, and background synchronization) or accepting traffic.
+requireEnv();
+
+const { default: app, startBackgroundServices } = await import("./app.js");
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, "0.0.0.0", () => {
+  // eslint-disable-next-line no-console
+  console.log(`🚀 Backend running on port ${PORT}`);
+  // Optional background work starts only after configuration validation and listen.
+  startBackgroundServices();
+});

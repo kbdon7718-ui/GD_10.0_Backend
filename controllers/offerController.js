@@ -1,45 +1,32 @@
 async function getFetch() {
   if (typeof fetch === "function") return fetch;
-  try {
-    const mod = await import("node-fetch");
-    return mod.default || mod;
-  } catch (e) {
-    throw new Error("No fetch implementation available. Install node-fetch or use Node 18+");
-  }
+  const mod = await import("node-fetch");
+  return mod.default || mod;
 }
 
-export async function handleOfferPost(req, res) {
+export async function handleOfferPost(req, res, next) {
   const body = req.body || {};
-
-  // Compatibility alias: customer backend posts to /api/offer.
-  // We log and forward the same payload to existing /api/vendor/offer
-  // so SSE vendor UI receives it unchanged.
   try {
     console.log("Pickup offer received", body);
-  } catch (_e) {
-    console.log("Pickup offer received");
-  }
-
-  try {
-    const _fetch = await getFetch();
-    // Use the app's listen port (Render sets PORT). Using req.socket.localPort can be unreliable behind proxies.
+    const request = await getFetch();
     const port = process.env.PORT || 3000;
-    const url = `http://127.0.0.1:${port}/api/vendor/offer`;
-
-    const forwardResp = await _fetch(url, {
+    const response = await request(`http://127.0.0.1:${port}/api/vendor/offer`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-
-    if (!forwardResp.ok) {
-      const txt = await forwardResp.text().catch(() => "");
-      console.warn("/api/offer forwarded but got non-2xx:", forwardResp.status, txt);
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      console.warn("/api/offer forwarded but got non-2xx:", response.status, detail);
     }
+    return res.json({ success: true, data: { forwarded: response.ok } });
   } catch (err) {
+    // Forwarding failure is a compatibility success; only response failures are unexpected.
     console.error("/api/offer forward-to /api/vendor/offer failed:", err?.message || err);
-    // Intentionally still return ok:true (compat alias endpoint)
+    try {
+      return res.json({ success: true, data: { forwarded: false } });
+    } catch (responseError) {
+      return next(responseError);
+    }
   }
-
-  return res.status(200).json({ ok: true });
 }

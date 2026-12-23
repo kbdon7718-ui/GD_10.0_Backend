@@ -1,5 +1,6 @@
 import express from 'express';
 import { pool } from '../config/db.js';
+import { isOpaqueId, loadScrapNames, pickItems, resolveScrapName, summarizeItems } from '../utils/pickupEnrichment.js';
 
 // Helper to obtain a fetch implementation that works in Node 18+ (global fetch)
 // or falls back to the node-fetch package when present.
@@ -96,22 +97,32 @@ router.get('/nearby', async (req, res) => {
     // Calculate distance at query time using Postgres earthdistance / haversine fallback
     // We'll use Haversine formula in SQL to avoid extension dependency
 
+    // HAVING without GROUP BY is invalid for a non-aggregate expression, so the
+    // distance is computed in a sub-select and filtered in the outer WHERE.
+    // LEAST/GREATEST keeps acos() inside [-1, 1] when the points coincide.
     const q = `
-      SELECT id, customer_request_id, latitude, longitude, scrap_type, estimated_weight, status, assigned_vendor_id,
-      ( 6371 * acos( cos( radians($1) ) * cos( radians( latitude ) ) * cos( radians( longitude ) - radians($2) ) + sin( radians($1) ) * sin( radians( latitude ) ) ) ) AS distance_km
-      FROM pickup_orders
-      WHERE status = 'open'
-      HAVING ( 6371 * acos( cos( radians($1) ) * cos( radians( latitude ) ) * cos( radians( longitude ) - radians($2) ) + sin( radians($1) ) * sin( radians( latitude ) ) ) ) <= $3
+      SELECT * FROM (
+        SELECT id, customer_request_id, latitude, longitude, scrap_type, estimated_weight, status, assigned_vendor_id,
+        ( 6371 * acos( LEAST(1, GREATEST(-1,
+            cos( radians($1) ) * cos( radians( latitude ) ) * cos( radians( longitude ) - radians($2) )
+            + sin( radians($1) ) * sin( radians( latitude ) )
+        )) ) ) AS distance_km
+        FROM pickup_orders
+        WHERE status = 'open'
+      ) nearby
+      WHERE distance_km <= $3
       ORDER BY distance_km ASC
       LIMIT 100
     `;
 
     const pickups = (await pool.query(q, [latitude, longitude, Number(radius_km)])).rows;
+    const scrapNames = await loadScrapNames();
 
     // Hide customer_request_id from listing (it's not PII), but do not reveal customer contact
     const sanitized = pickups.map(p => ({
       id: p.id,
-      scrap_type: p.scrap_type,
+      request_id: p.customer_request_id,
+      scrap_type: resolveScrapName(p.scrap_type, scrapNames) || (isOpaqueId(String(p.scrap_type || '')) ? '' : p.scrap_type),
       estimated_weight: p.estimated_weight,
       latitude: p.latitude,
       longitude: p.longitude,
@@ -211,7 +222,7 @@ export function startPickupSync() {
       // Query customer `pickups` table. Customer schema may store items in `pickup_items`.
       // We request id (as request_id), latitude, longitude, status and embed pickup_items.
       // Supabase REST allows embedding related tables: pickups?select=id,latitude,longitude,status,pickup_items(estimated_quantity,scrap_type_id)&status=eq.REQUESTED
-      const q = `${url.replace(/\/+$/, '')}/rest/v1/pickups?select=id,latitude,longitude,status,pickup_items(estimated_quantity,scrap_type_id)&status=eq.REQUESTED`;
+      const q = `${url.replace(/\/+$/, '')}/rest/v1/pickups?select=*,pickup_items(*)&status=eq.REQUESTED`;
       const resp = await fetch(q, {
         headers: {
           apikey: key,
@@ -227,21 +238,19 @@ export function startPickupSync() {
       const rows = await resp.json();
       if (!Array.isArray(rows) || rows.length === 0) return;
 
+      const scrapNames = await loadScrapNames();
+
       for (const r of rows) {
         // Map customer's row shape to our vendor mirror shape
         const request_id = r.request_id || r.id || r.requestId;
         const latitude = Number(r.latitude);
         const longitude = Number(r.longitude);
-        // If customer stores items in pickup_items, pick the first item's scrap_type_id and estimated_quantity
-        let scrap_type = 'unknown';
-        let estimated_weight = null;
-        if (Array.isArray(r.pickup_items) && r.pickup_items.length > 0) {
-          const item = r.pickup_items[0];
-          scrap_type = item.scrap_type_id || 'unknown';
-          estimated_weight = item.estimated_quantity != null ? Number(item.estimated_quantity) : null;
-        }
+        // Join every item's readable scrap name and sum the estimated weights.
+        const summary = summarizeItems(pickItems(r), scrapNames);
+        let scrap_type = summary.names.join(', ');
+        let estimated_weight = summary.quantity;
         // fallback fields
-        scrap_type = scrap_type || r.scrap_type || r.scrapType || 'unknown';
+        scrap_type = scrap_type || resolveScrapName(r.scrap_type || r.scrapType, scrapNames) || 'unknown';
         estimated_weight = estimated_weight != null ? estimated_weight : (r.estimated_weight != null ? Number(r.estimated_weight) : null);
         if (!request_id || Number.isNaN(latitude) || Number.isNaN(longitude)) continue;
 

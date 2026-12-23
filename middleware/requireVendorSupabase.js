@@ -1,8 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
 import { getSupabasePublicClient } from "../utils/supabaseClients.js";
-import dotenv from "dotenv";
-
-dotenv.config();
 
 function requireEnv(name) {
   const value = process.env[name];
@@ -76,6 +73,7 @@ export async function requireVendorSupabase(req, res, next) {
     }
 
     req.authUser = user;
+    req.authRole = role;
     req.vendorProfile = {
       role,
       vendor_id: profile.vendor_id,

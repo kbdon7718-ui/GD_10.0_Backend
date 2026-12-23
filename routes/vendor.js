@@ -1,11 +1,9 @@
 import express from "express";
 import { pool } from "../config/db.js";
 import { requireVendorSupabase } from "../middleware/requireVendorSupabase.js";
-import dotenv from "dotenv";
 import { createHmac } from "crypto";
 import { getVapidPublicKey, sendPushToVendor, upsertVendorPushSubscription } from '../utils/pushNotifications.js';
-
-dotenv.config();
+import { normalizeOffer } from '../utils/pickupEnrichment.js';
 
 const router = express.Router();
 
@@ -37,10 +35,10 @@ function computeOfferExpiryMs(offer) {
     if (Number.isFinite(s) && s > 0) return Date.now() + s * 1000;
   }
 
-  // fallback: 60s from received_at
+  // fallback: 2 minutes from received_at (matches the vendor app countdown)
   const receivedAt = offer.received_at || offer.receivedAt;
   const base = receivedAt ? Date.parse(String(receivedAt)) : Date.now();
-  return (Number.isNaN(base) ? Date.now() : base) + 60 * 1000;
+  return (Number.isNaN(base) ? Date.now() : base) + 120 * 1000;
 }
 
 function prunePendingOffersForVendor(vendor_id) {
@@ -252,11 +250,22 @@ router.post('/offer', async (req, res) => {
 
     // Keep all extra fields (customer_name, address, amount, etc.) if customer backend sends them.
     // Avoid storing vendor_id inside the offer object.
+    // Resolve readable scrap type / weight / customer name so the vendor never
+    // sees raw ids or "N/A" when the customer system sent them indirectly.
+    const enriched = await normalizeOffer({ ...rest, request_id });
+    const receivedAt = Date.now();
     const offer = {
-      ...rest,
+      ...enriched,
       request_id,
-      received_at: new Date().toISOString(),
+      received_at: new Date(receivedAt).toISOString(),
     };
+    // Fix the deadline once, at receipt. A bare ttl would otherwise be
+    // re-evaluated against "now" on every read and the offer would never expire.
+    if (!offer.expires_at && !offer.expiresAt) {
+      const ttl = Number(offer.ttl_seconds ?? offer.ttlSeconds ?? offer.expires_in ?? offer.expiresIn);
+      const seconds = Number.isFinite(ttl) && ttl > 0 ? ttl : 120;
+      offer.expires_at = new Date(receivedAt + seconds * 1000).toISOString();
+    }
     // Persist for later retrieval
     addPendingOffer(vendor_id, offer);
     // Forward to SSE clients
@@ -266,7 +275,9 @@ router.post('/offer', async (req, res) => {
     try {
       const scrap = offer?.scrap_type || offer?.scrapType || 'scrap';
       const qty = offer?.estimated_quantity ?? offer?.estimated_weight ?? offer?.estimatedWeight ?? '';
-      const body = qty ? `${scrap} • Qty: ${qty}` : String(scrap);
+      const who = offer?.customer_name || offer?.customer_email || '';
+      const parts = [String(scrap), qty ? `${qty} kg` : '', who].filter(Boolean);
+      const body = parts.join(' • ');
       await sendPushToVendor({
         vendor_id,
         title: 'New pickup offer',
@@ -448,7 +459,16 @@ router.post('/availability', async (req, res) => {
       // Still respond success so UI can operate locally.
       return res.json({ success: true, forwarded: false });
     }
-    await forwardJson({ url, payload: { vendor_id, available: !!available } });
+    try {
+      await forwardJson({ url, payload: { vendor_id, available: !!available } });
+    } catch (forwardErr) {
+      // The customer system does not implement availability (404/405) or is
+      // briefly unreachable; the vendor's choice still applies in the app.
+      if ([404, 405, 501, 502].includes(Number(forwardErr?.status))) {
+        return res.json({ success: true, forwarded: false });
+      }
+      throw forwardErr;
+    }
     return res.json({ success: true, forwarded: true });
   } catch (err) {
     console.error('availability forward error', err);
