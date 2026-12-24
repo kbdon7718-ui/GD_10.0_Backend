@@ -322,6 +322,20 @@ router.post('/offer', async (req, res) => {
   }
 });
 
+// Customer system withdraws an offer (another vendor accepted it, the search
+// ring ended, or the customer cancelled). The vendor app drops it on its next poll.
+router.post('/offer/withdraw', (req, res) => {
+  const token = String(process.env.VENDOR_API_TOKEN || '').trim();
+  if (token && token !== 'change_me') {
+    const auth = String(req.headers.authorization || '');
+    if (auth !== `Bearer ${token}`) return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const { vendor_id, request_id } = req.body || {};
+  if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+  removePendingOffer(vendor_id, request_id);
+  sendSse(vendor_id, 'pickup_offer_withdrawn', { request_id: String(request_id) });
+  return res.json({ success: true });
+});
 // Vendor accepts an offer; forward acceptance to customer backend
 router.post('/accept', async (req, res) => {
   try {

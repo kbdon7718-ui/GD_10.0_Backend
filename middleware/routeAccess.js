@@ -5,6 +5,8 @@ import { requireVendorSupabase } from "./requireVendorSupabase.js";
 const PUBLIC_VENDOR_ROUTES = new Set([
   "GET /push/public-key",
   "POST /offer",
+  // Called by the customer system; checks VENDOR_API_TOKEN itself when configured.
+  "POST /offer/withdraw",
 ]);
 
 // These routes already attach requireVendorSupabase in routes/vendor.js. Keeping
