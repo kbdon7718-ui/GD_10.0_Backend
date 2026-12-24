@@ -7,6 +7,7 @@ const PUBLIC_VENDOR_ROUTES = new Set([
   "POST /offer",
   // Called by the customer system; checks VENDOR_API_TOKEN itself when configured.
   "POST /offer/withdraw",
+  "POST /notify",
 ]);
 
 // These routes already attach requireVendorSupabase in routes/vendor.js. Keeping

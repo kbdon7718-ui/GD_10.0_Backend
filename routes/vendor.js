@@ -435,6 +435,31 @@ router.post('/bids/withdraw', async (req, res) => {
   }
 });
 
+// Customer system tells a vendor about something that changed (their price
+// offer was accepted, the customer cancelled or chose another partner).
+// Shown as a push notification and as an event for the open app.
+router.post('/notify', async (req, res) => {
+  const token = String(process.env.VENDOR_API_TOKEN || '').trim();
+  if (token && token !== 'change_me') {
+    const auth = String(req.headers.authorization || '');
+    if (auth !== `Bearer ${token}`) return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const { vendor_id, title, body, tag, request_id } = req.body || {};
+  if (!vendor_id || !title) return res.status(400).json({ error: 'vendor_id and title required' });
+  const notice = {
+    title: String(title).slice(0, 80),
+    body: String(body || '').slice(0, 200),
+    tag: String(tag || `notice-${request_id || Date.now()}`).slice(0, 80),
+    request_id: request_id ? String(request_id) : null,
+  };
+  sendSse(vendor_id, 'vendor_notice', notice);
+  try {
+    await sendPushToVendor({ vendor_id, title: notice.title, body: notice.body, url: '/', data: { request_id: notice.request_id, tag: notice.tag } });
+  } catch (_e) {
+    // Push is best effort; the app also polls.
+  }
+  return res.json({ success: true });
+});
 // Vendor accepts an offer; forward acceptance to customer backend
 router.post('/accept', async (req, res) => {
   try {
