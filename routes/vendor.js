@@ -179,6 +179,35 @@ async function forwardJson({ url, payload }) {
     e.status = resp.status;
     throw e;
   }
+  return resp.json().catch(() => ({}));
+}
+
+// Base URL of the customer system, derived from the accept URL that is
+// already configured (or CUSTOMER_BACKEND_URL when set).
+function customerBackendUrl(path) {
+  const explicit = String(process.env.CUSTOMER_BACKEND_URL || '').trim();
+  let base = explicit;
+  if (!base && process.env.CUSTOMER_BACKEND_ACCEPT_URL) {
+    try {
+      base = new URL(process.env.CUSTOMER_BACKEND_ACCEPT_URL).origin;
+    } catch (_e) {
+      base = '';
+    }
+  }
+  if (!base) return null;
+  return `${base.replace(/\/+$/, '')}${path}`;
+}
+
+// Turn the customer system's reply into a short message for the vendor app.
+function upstreamMessage(err, fallback) {
+  const m = /\{.*\}/s.exec(String(err?.message || ''));
+  if (m) {
+    try {
+      const parsed = JSON.parse(m[0]);
+      if (parsed?.error) return String(parsed.error);
+    } catch (_e) {}
+  }
+  return fallback;
 }
 
 // SSE endpoint for vendor clients to receive offers
@@ -336,6 +365,76 @@ router.post('/offer/withdraw', (req, res) => {
   sendSse(vendor_id, 'pickup_offer_withdrawn', { request_id: String(request_id) });
   return res.json({ success: true });
 });
+// --- Open orders board -------------------------------------------------------
+// Orders nobody has taken yet. The customer system applies the privacy rules
+// (no name, phone or full address until the vendor gets the order).
+router.post('/board', async (req, res) => {
+  try {
+    const { vendor_id, latitude, longitude } = req.body || {};
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    const url = customerBackendUrl('/api/vendor/board');
+    if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    const data = await forwardJson({
+      url,
+      payload: { vendor_id, ...(Number.isFinite(lat) && Number.isFinite(lng) ? { latitude: lat, longitude: lng } : {}) },
+    });
+    return res.json({ success: true, radiusKm: data?.radiusKm ?? null, posts: Array.isArray(data?.posts) ? data.posts : [] });
+  } catch (err) {
+    console.error('board forward error', err);
+    return res.status(err?.status || 500).json({ error: upstreamMessage(err, 'Could not load open orders') });
+  }
+});
+
+router.post('/board/accept', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body || {};
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = customerBackendUrl('/api/vendor/board/accept');
+    if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
+    const enrich = await getVendorEnrichment(vendor_id);
+    const data = await forwardJson({ url, payload: { vendor_id, request_id: String(request_id), ...enrich } });
+    removePendingOffer(vendor_id, request_id);
+    return res.json({ success: true, pickup: data?.pickup || null });
+  } catch (err) {
+    console.error('board accept forward error', err);
+    return res.status(err?.status || 500).json({ error: upstreamMessage(err, 'Could not take this order') });
+  }
+});
+
+router.post('/bids', async (req, res) => {
+  try {
+    const { vendor_id, request_id, amount, note } = req.body || {};
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = customerBackendUrl('/api/vendor/bids');
+    if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
+    const enrich = await getVendorEnrichment(vendor_id);
+    const data = await forwardJson({
+      url,
+      payload: { vendor_id, request_id: String(request_id), amount, note: note == null ? null : String(note).slice(0, 300), ...enrich },
+    });
+    return res.json({ success: true, offer: data?.offer || null });
+  } catch (err) {
+    console.error('bid forward error', err);
+    return res.status(err?.status || 500).json({ error: upstreamMessage(err, 'Could not send your offer') });
+  }
+});
+
+router.post('/bids/withdraw', async (req, res) => {
+  try {
+    const { vendor_id, request_id } = req.body || {};
+    if (!vendor_id || !request_id) return res.status(400).json({ error: 'vendor_id and request_id required' });
+    const url = customerBackendUrl('/api/vendor/bids/withdraw');
+    if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
+    const data = await forwardJson({ url, payload: { vendor_id, request_id: String(request_id) } });
+    return res.json({ success: true, withdrawn: Boolean(data?.withdrawn) });
+  } catch (err) {
+    console.error('bid withdraw forward error', err);
+    return res.status(err?.status || 500).json({ error: upstreamMessage(err, 'Could not withdraw your offer') });
+  }
+});
+
 // Vendor accepts an offer; forward acceptance to customer backend
 router.post('/accept', async (req, res) => {
   try {

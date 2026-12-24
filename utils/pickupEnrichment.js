@@ -367,7 +367,48 @@ function toVendorPickup(row, profile) {
     completed_at: row.completed_at || null,
     cancelled_at: row.cancelled_at || null,
     cancel_reason: firstText(row.cancel_reason, row.cancel_note) || null,
+    expected_amount: toNumber(row.expected_amount),
+    agreed_amount: toNumber(row.agreed_amount),
+    photos: [],
   };
+}
+
+// Customer reference photos for the given pickups: pickup id -> signed URLs.
+// Photos live in a private bucket of the customer project; links expire.
+async function signedPickupPhotos(pickupIds, expiresIn = 3600) {
+  const out = new Map();
+  const cfg = customerConfig();
+  const ids = [...new Set((pickupIds || []).filter(Boolean).map(String))];
+  if (!cfg || !ids.length) return out;
+  const list = ids.map((id) => encodeURIComponent(id)).join(",");
+  const rows = await customerGet(
+    `/rest/v1/pickup_media?pickup_id=in.(${list})&select=pickup_id,storage_path,created_at&order=created_at.asc`
+  );
+  if (!Array.isArray(rows) || !rows.length) return out;
+  try {
+    const _fetch = await getFetch();
+    const res = await _fetch(`${cfg.base}/storage/v1/object/sign/pickup-media`, {
+      method: "POST",
+      headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ expiresIn, paths: rows.map((r) => r.storage_path) }),
+    });
+    if (!res.ok) return out;
+    const signed = await res.json();
+    const urlByPath = new Map(
+      (Array.isArray(signed) ? signed : [])
+        .filter((s) => s?.signedURL && s?.path)
+        .map((s) => [s.path, `${cfg.base}/storage/v1${s.signedURL}`])
+    );
+    for (const r of rows) {
+      const url = urlByPath.get(r.storage_path);
+      if (!url) continue;
+      const key = String(r.pickup_id);
+      out.set(key, [...(out.get(key) || []), url]);
+    }
+  } catch (_e) {
+    // Photos are optional; the pickup still shows without them.
+  }
+  return out;
 }
 
 /**
@@ -399,6 +440,12 @@ export async function listVendorPickups(vendorId, { historyLimit = 50 } = {}) {
     for (const p of Array.isArray(rows) ? rows : []) profiles.set(String(p.id), p);
   }
 
-  const map = (rows) => rows.map((r) => toVendorPickup(r, profiles.get(String(r.customer_id))));
+  const photos = await signedPickupPhotos(activeRows.map((r) => r.id));
+  const map = (rows) =>
+    rows.map((r) => {
+      const pickup = toVendorPickup(r, profiles.get(String(r.customer_id)));
+      pickup.photos = photos.get(String(r.id)) || [];
+      return pickup;
+    });
   return { active: map(activeRows), history: map(historyRows), available: true };
 }
