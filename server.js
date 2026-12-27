@@ -1,6 +1,7 @@
 import "dotenv/config";
 
 import { requireEnv } from "./config/requireEnv.js";
+import { startKeepAlive } from "./utils/keepAlive.js";
 
 // Validate configuration before importing the application (which initializes routes,
 // database clients, and background synchronization) or accepting traffic.
@@ -14,4 +15,6 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(`🚀 Backend running on port ${PORT}`);
   // Optional background work starts only after configuration validation and listen.
   startBackgroundServices();
+  // Free hosting sleeps after 15 idle minutes; ping ourselves so requests never wait for a cold start.
+  startKeepAlive();
 });

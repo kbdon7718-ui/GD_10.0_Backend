@@ -2,7 +2,7 @@ import express from "express";
 import { pool } from "../config/db.js";
 import { requireVendorSupabase } from "../middleware/requireVendorSupabase.js";
 import { createHmac } from "crypto";
-import { getVapidPublicKey, sendPushToVendor, upsertVendorPushSubscription } from '../utils/pushNotifications.js';
+import { getVapidPublicKey, getVendorPushStatus, sendPushToVendor, upsertVendorPushSubscription } from '../utils/pushNotifications.js';
 import { listVendorPickups, normalizeOffer } from '../utils/pickupEnrichment.js';
 
 const router = express.Router();
@@ -263,6 +263,36 @@ router.get('/push/public-key', (req, res) => {
   return res.json({ success: true, publicKey: key });
 });
 
+// Is this vendor reachable by push? (used by the app to repair a lost subscription)
+router.get('/push/status', async (req, res) => {
+  try {
+    const vendor_id = req.vendorProfile?.vendor_id || req.query.vendor_id;
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    return res.json({ success: true, ...(await getVendorPushStatus(vendor_id)) });
+  } catch (err) {
+    console.error('push status error', err);
+    return res.status(500).json({ error: 'Could not check notifications' });
+  }
+});
+// Sends a harmless test notification to the vendor's own devices only.
+router.post('/push/test', async (req, res) => {
+  try {
+    const vendor_id = req.vendorProfile?.vendor_id || req.body?.vendor_id;
+    if (!vendor_id) return res.status(400).json({ error: 'vendor_id required' });
+    const result = await sendPushToVendor({
+      vendor_id,
+      title: 'Test notification',
+      body: 'Notifications are working on this phone. New pickup requests will look like this.',
+      url: '/',
+      tag: 'push-test',
+      ttl: 300,
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('push test error', err);
+    return res.status(500).json({ error: 'Could not send the test notification' });
+  }
+});
 router.post('/push/subscribe', async (req, res) => {
   try {
     const { vendor_id, subscription } = req.body || {};
@@ -335,10 +365,14 @@ router.post('/offer', async (req, res) => {
       const body = parts.join(' • ');
       await sendPushToVendor({
         vendor_id,
-        title: 'New pickup offer',
+        title: 'New pickup request',
         body,
         url: '/?tab=pickup',
+        tag: `offer-${offer.request_id}`,
         data: { request_id: offer.request_id },
+        // The vendor has 2 minutes to answer; a late push is worse than none.
+        ttl: 120,
+        urgency: 'high',
       });
     } catch (_e) {
       // Ignore push failures; SSE + pending offers still work.
@@ -454,7 +488,7 @@ router.post('/notify', async (req, res) => {
   };
   sendSse(vendor_id, 'vendor_notice', notice);
   try {
-    await sendPushToVendor({ vendor_id, title: notice.title, body: notice.body, url: '/', data: { request_id: notice.request_id, tag: notice.tag } });
+    await sendPushToVendor({ vendor_id, title: notice.title, body: notice.body, url: '/', tag: notice.tag, data: { request_id: notice.request_id }, ttl: 6 * 3600, urgency: 'high' });
   } catch (_e) {
     // Push is best effort; the app also polls.
   }
