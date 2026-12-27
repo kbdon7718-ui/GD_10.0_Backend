@@ -314,11 +314,20 @@ router.post('/live-location', async (req, res) => {
     const url = process.env.CUSTOMER_BACKEND_LOCATION_URL; // e.g. https://customer.example.com/api/vendor-location
     if (!url) return res.status(400).json({ error: 'Customer backend URL not configured' });
     const _fetch = await getFetch();
-    await _fetch(url, {
+    const payload = JSON.stringify({ vendor_id, latitude, longitude, ...(offer_url ? { offer_url } : {}) });
+    // Sign the request like every other call to the customer backend. The customer backend only
+    // accepts a new vendor or a changed offer_url when this signature is valid.
+    const sig = signBodyHex(payload);
+    const upstream = await _fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ vendor_id, latitude, longitude, ...(offer_url ? { offer_url } : {}) })
+      headers: { 'Content-Type': 'application/json', ...(sig ? { 'x-scrapco-signature': sig } : {}) },
+      body: payload
     });
+    if (!upstream.ok) {
+      // Keep the vendor app working, but make the problem visible in the logs.
+      const txt = await upstream.text().catch(() => '');
+      console.warn(`live-location rejected by customer backend (${upstream.status}): ${String(txt).slice(0, 200)}`);
+    }
     return res.json({ success: true });
   } catch (err) {
     console.error('live-location forward error', err);
